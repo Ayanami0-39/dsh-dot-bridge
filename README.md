@@ -2,7 +2,7 @@
 
 一个极简、零外部依赖的 **DeepSeek Harness (DSH)** 插件：通过 **Dot Email (SMTP)** 或 **Slack 后台浏览器 (CDP)** 唤醒 **OpenAI Dot**（支持 Dot 内的**全部模型与推理档位**，如 `GPT-6.3 Astra Ultra`、`GPT-6.2`、`GPT-6.1 Sol`、`o3`、`auto` 等），并通过**原子本地文件回传（`.md` + `.done`）**低延迟收回结果。
 
-> **核心优势**：不抢桌面焦点、不逆向 ChatGPT 内部接口、零 npm 第三方依赖（仅用 Node 22 内置模块）、支持 SMTP HTTP CONNECT 代理隧道，且使用你自己的 OpenAI Dot 额度。
+> **核心优势**：不抢桌面焦点、不逆向 ChatGPT 内部接口、**不需要打开或安装本地 Codex CLI / Codex App**、零 npm 第三方依赖（仅用 Node 22 内置模块）、支持 SMTP HTTP CONNECT 代理隧道，且使用你自己的 OpenAI Dot 额度。
 
 ---
 
@@ -29,41 +29,57 @@ dsh-dot-bridge 插件 ──(Dot Email SMTP / Slack CDP)──▶ OpenAI Dot
 
 ---
 
-## 前置条件
+## 前置条件与运行要求
 
 1. **DeepSeek Harness (DSH)**（Node.js >= 22，零额外 npm 依赖）。
-2. **ChatGPT 桌面版**在后台运行，且已开启本地电脑连接（供 Dot 在 `subagent` 模式下访问本机目录并写入回传文件）。
+2. **ChatGPT 桌面版**在后台运行，且已开启本地电脑连接（供 Dot 在 `subagent` 模式或 Email 本地回传模式下访问本机目录并写入结果文件）。
+   - **不需要打开或安装本机 Codex（Codex CLI / Codex App）**。本插件全程通过 OpenAI Dot 云端 + ChatGPT 桌面版的本地连接执行，不调用本地 `codex` 进程，也不消耗 Codex 独立限额。
 3. 选择以下任意一种唤醒通道：
-   - **推荐：Dot Email** —— 在 ChatGPT 桌面版 Dot 设置（`Customize` → `Email`）中启用你的专属 `@*.dotmail.com` 地址，并准备与 ChatGPT 账号一致的发件邮箱 SMTP 应用专用密码（如 Gmail App Password）。
+   - **推荐：Dot Email** —— 在 ChatGPT 桌面版 Dot 设置中启用专属 `@*.dotmail.com` 地址，并准备与 ChatGPT 登录邮箱一致的发件邮箱 SMTP 应用专用密码。
    - **备选：Slack 后台浏览器 (CDP)** —— 将 Dot 绑定到个人 Slack 工作区，并以 `--remote-debugging-port=9222` 启动 Chrome。
 
 ---
 
-## 安装与配置
+## 快速上手指南（约 3–5 分钟）
 
-### 1. 在 DSH 中安装插件
+### 第一步：在 DSH 中安装插件
 
-将本仓库克隆到本机固定目录（例如 `C:\dsh-plugins\dsh-dot-bridge`），然后在 DSH 中：
+- **方式 A（推荐，一键从 GitHub 安装）**：
+  1. 打开 DSH → **插件 (Plugins)** → **添加插件 (Add plugin)**。
+  2. 直接输入：`github:hartienyu/dsh-dot-bridge`，安装并启用。
+- **方式 B（本地克隆安装，适合二次开发）**：
+  1. 执行 `git clone https://github.com/hartienyu/dsh-dot-bridge.git` 到本机固定目录（例如 `C:\dsh-plugins\dsh-dot-bridge`）。
+  2. 在 DSH 的 **插件 → 添加插件** 中输入该目录的**绝对路径**，安装并启用。
 
-1. 打开 **插件 (Plugins)** → **添加插件 (Add plugin)**。
-2. 输入插件目录的**绝对路径**（包含 `package.json` 和 `cordis.patch.yml` 的目录），安装并启用。
+### 第二步：在 ChatGPT 桌面版启用 Dot Email 并连接本机
 
-### 2. 配置本地凭据（不要将密码写入 `cordis.patch.yml`）
+1. 打开 **ChatGPT 桌面版**，进入你的个人 Dot 页面。
+2. 确认已允许 Dot 访问当前电脑（在 Dot 面板的设备连接选项中保持已授权状态）。
+3. 点击右上角 **Customize** → **Email**，设置并启用你的 Dot 专属邮箱地址（形如 `yourdot@xxxx.dotmail.com`）。
 
-插件按 DSH 凭据优先级读取密钥（优先 `~/.dsh/.credentials.yaml`，其次环境变量）：
+### 第三步：获取发件邮箱的 SMTP 应用专用密码并写入 DSH 凭据
+
+> **重要**：发件邮箱（`smtpUser` / `emailFrom`）必须与你的 **ChatGPT 登录邮箱完全一致**，否则 Dot 会拒收邮件。
+
+常见邮箱获取方式：
+- **Gmail**：开启两步验证后，打开 [Google App Passwords](https://myaccount.google.com/apppasswords)，新建名为 `DSH Dot Bridge` 的 16 位应用专用密码（去掉空格）。SMTP 服务器：`smtp.gmail.com`，端口 `465`，`smtpSecure: true`。
+- **QQ 邮箱**：设置 → 账户 → 开启 POP3/SMTP 服务，生成授权码。SMTP 服务器：`smtp.qq.com`，端口 `465`，`smtpSecure: true`。
+- **Outlook / Microsoft 365**：SMTP 服务器：`smtp.office365.com`，端口 `587`，`smtpSecure: false`（STARTTLS）。
+
+将拿到的密码写入 `~/.dsh/.credentials.yaml`（**不要**明文写进 `cordis.patch.yml`）：
 
 ```yaml
 # ~/.dsh/.credentials.yaml
 version: 1
 refs:
   DOT_SMTP_PASS: 你的邮箱应用专用密码
-  # 如需同时使用 Slack 通道或读取 Slack 线程，再配置：
+  # 如需同时使用 Slack 通道或读取 Slack 线程，再补充：
   # SLACK_USER_TOKEN: xoxp-你的Slack用户Token
 ```
 
-### 3. 配置插件参数（推荐 Dot Email 方案）
+### 第四步：配置插件参数
 
-在 DSH 插件设置或 Profile 的 `cordis.patch.yml` 中配置 `dot-bridge`：
+在 DSH 插件设置界面（或 Profile 目录下的 `cordis.patch.yml` 对应 `dot-bridge` 条目）填入以下配置：
 
 ```yaml
 - id: dot-bridge
@@ -74,7 +90,7 @@ refs:
     smtpHost: smtp.gmail.com
     smtpPort: 465
     smtpSecure: true
-    smtpProxy: ""                      # 如需走本地代理可填 http://127.0.0.1:7890
+    smtpProxy: ""                      # 直连 465 超时时填本地 HTTP 代理，如 http://127.0.0.1:7890
     smtpUser: your-account@gmail.com   # 必须与 ChatGPT 登录邮箱一致
     smtpPassEnv: DOT_SMTP_PASS
     emailFrom: your-account@gmail.com
@@ -89,6 +105,14 @@ refs:
 ```
 
 > 若同时使用 Slack 通道，可补充 `cdpUrl`、`channelId`、`dotUserId`、`dotBotId`、`tokenEnv`；默认 `allowChannelOverride: false` 防止跨频道误发。
+
+### 第五步：只读自检与首次测试
+
+1. **只读自检（不发邮件、不耗额度）**：在 DSH 对话中让主模型调用 `dot_status`，确认看到：
+   - `Dot Email (SMTP): configured (to=..., host=..., pass=file)`
+   - `Handoff dir: ... (writable)`
+2. **干跑预览（不发邮件、不耗额度）**：让主模型调用 `dot_delegate` 并传 `dry_run: true`，检查生成的提示词与回传路径。
+3. **正式委派**：直接在 DSH 里说「把 xxx 交给 Dot 用 Astra Ultra 做（只读）」，DSH 会自动发邮件唤醒 Dot 并等待本地 `.md` + `.done` 文件落盘后返回结果。
 
 ---
 
@@ -128,6 +152,7 @@ npm test
 
 ## 常见问题与回滚
 
+- **需要打开本机 Codex 吗？**：不需要。只要 **ChatGPT 桌面版**在后台运行并已允许 Dot 访问本机电脑即可。
 - **SMTP `ETIMEDOUT`**：本机无法直连 `smtp.gmail.com:465` 时，在配置中填写 `smtpProxy: "http://127.0.0.1:<端口>"`（支持 HTTP `CONNECT` 隧道）或设置环境变量 `HTTPS_PROXY`。
 - **Dot 未收到或拒收邮件**：确认 `smtpUser` / `emailFrom` 与你的 ChatGPT 登录邮箱完全一致，且已在 Dot 设置中开启 Email。
 - **Slack API 发出消息但 Dot 无回应**：Slack `chat.postMessage` 会附带 `bot_id`，Dot 默认忽略机器人消息；请优先使用 `email` 或 `slack-cdp` 通道。
