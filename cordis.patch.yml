@@ -2,9 +2,23 @@
     - id: dot-bridge
       name: dsh-dot-bridge
       config:
+        transport: auto
+        dotEmail: ''
+        smtpHost: ''
+        smtpPort: 465
+        smtpSecure: true
+        smtpProxy: ''
+        smtpUser: ''
+        smtpPassEnv: DOT_SMTP_PASS
+        emailFrom: ''
+        cdpUrl: http://127.0.0.1:9222
         tokenEnv: SLACK_USER_TOKEN
         channelId: ''
+        dotUserId: ''
+        dotBotId: ''
         dotMention: ''
+        allowChannelOverride: false
+        strictDoneMarker: true
         defaultModel: gpt-6.3-astra
         defaultReasoningEffort: ultra
         defaultMode: subagent
