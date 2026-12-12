@@ -1,0 +1,14 @@
+- insert:
+    - id: dot-bridge
+      name: dsh-dot-bridge
+      config:
+        tokenEnv: SLACK_USER_TOKEN
+        channelId: ''
+        dotMention: ''
+        defaultModel: gpt-6.3-astra
+        defaultReasoningEffort: ultra
+        defaultMode: subagent
+        defaultDelivery: auto
+        defaultTimeoutSec: 600
+        handoffSubdir: .dsh-dot-bridge
+        cleanupHandoff: false

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Dot bridge (Slack + local handoff)",
+    "description": "Delegates DeepSeek Harness tasks to OpenAI Dot over Slack with low-latency local file handoff, supporting all models and reasoning efforts available in Dot."
+  }
+}

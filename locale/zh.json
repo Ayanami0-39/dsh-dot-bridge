@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Dot 桥接（Slack + 本地回传）",
+    "description": "通过 Slack 通道将 DeepSeek Harness 任务委派给 OpenAI Dot（支持 Dot 内全部模型与推理档位），并通过本地文件监听低延迟回收结果。"
+  }
+}
