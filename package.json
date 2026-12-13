@@ -1,8 +1,8 @@
 {
   "name": "dsh-dot-bridge",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "type": "module",
-  "description": "Delegate DeepSeek Harness tasks to OpenAI Dot via Dot Email (SMTP) or Slack Background CDP with verified atomic local file handoff.",
+  "description": "Delegate DeepSeek Harness tasks to OpenAI Dot via self-hosted MCP Events relay (preferred), Dot Email (SMTP/IMAP), or Slack Background CDP.",
   "license": "MIT",
   "engines": {
     "node": ">=22"
@@ -23,7 +23,10 @@
   ],
   "scripts": {
     "test": "node tests/bridge.test.mjs",
-    "check": "node --check index.js && node --check lib/prompt.js && node --check lib/slack.js && node --check lib/watcher.js && node --check lib/email.js && node --check lib/slack-cdp.js"
+    "check": "node --check index.js && node --check lib/mcp-relay.js && node --check lib/prompt.js && node --check lib/slack.js && node --check lib/watcher.js && node --check lib/email.js && node --check lib/imap.js && node --check lib/store.js && node --check lib/slack-cdp.js",
+    "check:server": "node --check server/server.js && node --check server/lib/webhooks.js && node --check server/lib/store.js",
+    "test:server": "node server/tests/server.test.mjs",
+    "test:all": "npm run check && npm test && npm run check:server && npm run test:server"
   },
   "peerDependencies": {
     "@deepseek-ai/schemastery": ">=3.18.0 <4.0.0"

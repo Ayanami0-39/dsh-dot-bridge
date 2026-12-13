@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Dot bridge (Email / Slack CDP + local handoff)",
-    "description": "Delegates DeepSeek Harness tasks to OpenAI Dot via Dot Email (SMTP) or Slack Background CDP with verified atomic local file handoff, supporting all models and reasoning efforts available in Dot."
+    "title": "Dot bridge (Self-hosted MCP Events Relay / Email / Slack)",
+    "description": "Delegates DeepSeek Harness tasks to OpenAI Dot via a self-hosted MCP Events relay (preferred, zero-approval desktop-free cloud mode), Dot Email (SMTP + IMAP), or Slack Background CDP, supporting GPT-6.3 Astra Ultra/Persistent and all Dot models."
   }
 }
