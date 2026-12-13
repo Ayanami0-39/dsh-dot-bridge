@@ -29,7 +29,7 @@ dsh-dot-mcp-server（自建独立服务端仓库）
 
 ## 前置条件
 
-1. 已部署你自己的 **[`dsh-dot-mcp-server`](https://github.com/hartienyu/dsh-dot-mcp-server)**（支持 VPS + Caddy、Docker Compose 或本机 + `cloudflared` 零服务器方案），并在 ChatGPT 中完成自定义 MCP 插件安装与 Dot `job.created` 订阅。
+1. 已部署你自己的 **[`dsh-dot-mcp-server`](https://github.com/hartienyu/dsh-dot-mcp-server)**（支持服务器 / VPS 部署、Docker Compose 或本机隧道方案），并在 ChatGPT 中完成自定义 MCP 插件安装与 Dot `job.created` 订阅。
 2. **DeepSeek Harness (DSH)**（Node.js >= 22）。
 
 ---
