@@ -116,7 +116,7 @@ test('status reports compatibility, per-queue subscription and outbox counts onl
   const f = await fixture(t);
   const tool = f.dotStatusTool;
   const out = await tool.execute({});
-  assert.equal(out.version, '0.6.0');
+  assert.equal(out.version, '0.6.1');
   assert.equal(out.mcpCompatible, true);
   assert.equal(out.mcpSubscriptionCount, 2);
   assert.equal(out.mcpQueueSubscriptionCount, 1);
@@ -240,6 +240,14 @@ test('failed, cancelled and completed stop polling; redact and truncate canonica
     assert.equal(out.warning, undefined);
     noLeak([out, f.dotDelegateTool.output.render({}, out)]);
   }
+});
+
+test('a relay URL without its private prefix stays redacted in results and rendering', async t => {
+  const f = await fixture(t, () => response({ ok: true, job: { ...job, status: 'completed', result: `${new URL(base).origin}/health OK` } }));
+  const tool = f.dotJobTool;
+  const out = await tool.execute({ job_id: job.id });
+  assert.equal(out.content, '[redacted]/health OK');
+  noLeak([out, tool.output.render({}, out)]);
 });
 
 test('HTTP error text, invalid JSON, network exceptions and subscription data do not leak', async t => {

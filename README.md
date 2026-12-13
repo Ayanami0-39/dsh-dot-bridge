@@ -1,4 +1,4 @@
-# dsh-dot-bridge v0.6.0
+# dsh-dot-bridge v0.6.1
 
 在 DeepSeek Harness（DSH）里通过自建 MCP Events 中继向 OpenAI Dot 派单，按操作 UUID 或任务 ID 查回结果。插件只使用这一条通道：DSH 通过 HTTPS 调用中继管理 API，中继通过 `job.created` 通知 Dot，由 Dot 领取任务并回写结果。
 
@@ -24,7 +24,7 @@ customAliases: {}
 stateDir: ''
 ```
 
-5. 调用 `dot_status({})`。确认 `version` 为 `0.6.0`、`mcpCompatible` 为 `true`、`mcpQueueSubscriptionCount` 大于 0。`mcpSubscriptionCount` 是所有队列的总数。仅有订阅或出站队列计数不代表 Dot 已收到、已领取或已完成。
+5. 调用 `dot_status({})`。确认 `version` 为 `0.6.1`、`mcpCompatible` 为 `true`、`mcpQueueSubscriptionCount` 大于 0。`mcpSubscriptionCount` 是所有队列的总数。仅有订阅或出站队列计数不代表 Dot 已收到、已领取或已完成。
 
 **数据与费用**：任务正文会发送到中继和 Dot，工具调用和结果可能进入 DSH 会话记录。只发送获准共享的材料，不要包含令牌、私有 URL 或本机凭据。`read_only:true` 是给 Dot 的行为要求，不是技术隔离。模型可用性、审批、计费与额度均以平台和账号为准。
 

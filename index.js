@@ -10,7 +10,7 @@ import { bool, healthSummary, jobOutput, object, redactor, statusOutput, str, tr
 
 export const name = 'dot-bridge';
 export const inject = ['tools'];
-const VERSION = '0.6.0';
+const VERSION = '0.6.1';
 const defaults = {
   mcpRelayUrl: '', mcpAdminTokenEnv: 'DOT_MCP_ADMIN_TOKEN', mcpQueue: 'default',
   defaultModel: 'gpt-6.3-astra', defaultReasoningEffort: 'ultra', defaultMode: 'subagent',
