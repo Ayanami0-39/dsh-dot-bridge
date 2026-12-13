@@ -1,98 +1,74 @@
-# dsh-dot-bridge (v0.5.0)
+# dsh-dot-bridge v0.6.0
 
-一个极简、零第三方依赖的 **DeepSeek Harness (DSH)** 插件：通过你自建的 **MCP Events 中继服务（[`dsh-dot-mcp-server`](https://github.com/hartienyu/dsh-dot-mcp-server)）** 唤醒 **OpenAI Dot**，在云端免审批运行 **GPT-6.3 Astra Ultra / Persistent**、**GPT-6.2**、**o3** 等原生子代理并自动回收结果。
+在 DeepSeek Harness（DSH）里通过自建 MCP Events 中继向 OpenAI Dot 派单，按操作 UUID 或任务 ID 查回结果。插件只使用这一条通道：DSH 通过 HTTPS 调用中继管理 API，中继通过 `job.created` 通知 Dot，由 Dot 领取任务并回写结果。
 
-> **核心特点**：
-> - **纯 MCP Events 架构**：不再依赖 Gmail SMTP/IMAP、Slack 或 ChatGPT 桌面版，全程标准 HTTPS + JSON。
-> - **零审批、免开桌面版**：通过官方 MCP Events（`job.created`）唤醒云端 Dot 自动领单与写回。
-> - **不走 Codex 限额**：实测走 Dot 云端原生子代理（不在提示词中调用外部 Codex CLI）不扣减 Codex 5 小时/周限额。
-> - **零第三方 npm 依赖**：仅使用 Node.js >= 22 内置模块。
+**升级顺序：先升级服务器/VPS 上的 [dsh-dot-mcp-server](https://github.com/hartienyu/dsh-dot-mcp-server) 到 0.2.0 或更高稳定版，再升级插件。** 0.1 可能忽略幂等键，导致重试创建重复任务。插件每次写入前都重新检查 `/api/status`，版本太旧、缺失或检查失败时停止写入。不要让新旧实例混在同一个负载均衡池中。
 
----
+## 安装与配置
 
-## 工作原理
+1. 准备 Node.js **≥ 22.13.0** 和 DSH。在服务器/VPS 部署中继，按服务端文档在 ChatGPT 中配置 **Dot MCP Server**，让 Dot 订阅目标队列的 `job.created`。该订阅与 DSH 插件是两个独立步骤。
+2. 在 DSH 的「插件 → 添加插件」选择本仓库本地目录。已有旧版时，按插件管理器提示重启 DSH 并开新会话确认工具版本。
+3. 在 DSH 凭据服务或启动 DSH 的进程环境中配置 `DOT_MCP_ADMIN_TOKEN`，其值为服务端的 `ADMIN_TOKEN`。这是中继管理权限，与 ChatGPT 的 MCP 接入凭据分开保管。不要把令牌填入对话、仓库、插件配置或命令行参数。
+4. 在插件设置里填写下列字段。`mcpRelayUrl` 是包含私有前缀的 **HTTPS 基址**，末尾不加 `/api`、`/mcp`、查询参数或片段。示例域名仅作占位。仅本机回环地址允许明文 HTTP 用于测试；插件不跟随重定向。
+
+```yaml
+mcpRelayUrl: https://relay.example.invalid/PRIVATE_PREFIX
+mcpAdminTokenEnv: DOT_MCP_ADMIN_TOKEN
+mcpQueue: default
+defaultModel: gpt-6.3-astra
+defaultReasoningEffort: ultra
+defaultMode: subagent
+defaultTimeoutSec: 600
+maxOutputChars: 60000
+customAliases: {}
+stateDir: ''
+```
+
+5. 调用 `dot_status({})`。确认 `version` 为 `0.6.0`、`mcpCompatible` 为 `true`、`mcpQueueSubscriptionCount` 大于 0。`mcpSubscriptionCount` 是所有队列的总数。仅有订阅或出站队列计数不代表 Dot 已收到、已领取或已完成。
+
+**数据与费用**：任务正文会发送到中继和 Dot，工具调用和结果可能进入 DSH 会话记录。只发送获准共享的材料，不要包含令牌、私有 URL 或本机凭据。`read_only:true` 是给 Dot 的行为要求，不是技术隔离。模型可用性、审批、计费与额度均以平台和账号为准。
+
+## 第一次调用：先留恢复键，再派单
+
+DSH 有 `skills` 服务时，插件注册 `dot-bridge` Skill；也可直接阅读 [调用指导](skills/dot-bridge/SKILL.md)。以下是工具调用示意，尖括号换成真实返回值，不是终端命令。
 
 ```text
-DSH 主模型 (调用 dot_delegate)
-      │  POST /api/jobs + GET /api/jobs/:id?wait=1
-      │  Authorization: Bearer <ADMIN_TOKEN>
-      ▼
-dsh-dot-mcp-server（自建独立服务端仓库）
-      ▲  MCP Events: 推送签名 job.created → Dot 调 claim_job / complete_job
-      │
-  个人 OpenAI Dot（云端原生子代理，gpt-6.3-astra / ultra）
+dot_status({"queue":"default"})
+dot_delegate({"task":"列出评审设计文档的三个问题","model":"auto","dry_run":true})
+dot_delegate({"task":"列出评审设计文档的三个问题","model":"auto","operation_id":"<上一步的 operationId>","wait":false})
+dot_job({"operation_id":"<原 operationId>"})
+dot_job({"job_id":"<已返回的 jobId>","wait":true,"timeout_seconds":120})
 ```
 
-服务端源码与部署教程已独立维护在：**[hartienyu/dsh-dot-mcp-server](https://github.com/hartienyu/dsh-dot-mcp-server)**。
+`dry_run` 只预览设置并生成 UUID，不读凭据、不联网、不记入恢复目录，也不回显任务。先保存这个 UUID：即使宿主在派单时只显示 `ABORTED`，也可以按它查回。正式调用省略 `operation_id` 时，每次都会生成新 UUID，**重复同一句任务并不会自动去重**。
 
----
+| 工具 | 入参和作用 |
+| --- | --- |
+| `dot_delegate` | 必填 `task`；可选 `operation_id`、`model`、`reasoning_effort`、`mode`（`direct` / `subagent`）、`queue`、`read_only`（默认 true）、`dry_run`、`wait`（默认 true）、`timeout_seconds`（10–3600）。建议用 `wait:false` 先收回执。 |
+| `dot_job` | `job_id` 与 `operation_id` 二选一。默认只查一次；`wait:true` 继续等待，可设置 `timeout_seconds`。不会创建新任务。 |
+| `dot_status` | 查看配置、版本、队列订阅、`mcpOutbox` 数量、服务端 `recentJobs` 和本机 `recentRuns` 各至多 10 条。可指定 `queue`；`check_mcp:false` 仅检查本地。 |
+| `dot_cancel` | **仅在用户明确要求远端取消时**传 `{"job_id":"<jobId>","confirm":true}`。按返回状态判断，只有 `cancelled` 表示中继已取消；已经发生的外部操作不随之撤销。 |
 
-## 前置条件
+`model` / `reasoningEffort` 是请求值；`reportedModel` / `reportedReasoningEffort` 是 Dot 自报，缺失时未知。支持 `auto`、`astra-ultra` 等别名和自定义字符串映射，例如 `customAliases: { fast: gpt-6.2 }`。指定 `subagent` 是请求由 Dot 使用子代理，不是执行保证。`content` 超出 `maxOutputChars`（2000–500000）时保留首尾并标记 `truncated`，提高上限后可按 ID 再查。
 
-1. 已部署你自己的 **[`dsh-dot-mcp-server`](https://github.com/hartienyu/dsh-dot-mcp-server)**（支持服务器 / VPS 部署、Docker Compose 或本机隧道方案），并在 ChatGPT 中完成自定义 MCP 插件安装与 Dot `job.created` 订阅。
-2. **DeepSeek Harness (DSH)**（Node.js >= 22）。
+## 恢复与故障处理
 
----
+- **正常回执**：`operationId` 是操作键，`jobId`（兼容字段 `taskId`）是远端任务 ID。201 表示新建，200 且 `replayed:true` 表示服务端回放旧操作；`queuedDeliveries` 是原任务的投递记录数，重放不会新增投递，也不代表已经送达。`pending` 且为 0 时直接返回并提示检查订阅，避免空等。`claimed` 表示已领取；终态是 `completed`、`failed`、`cancelled`。
+- **结果不明**：`submission_unknown`、本地 `unconfirmed` 或连接中断时，先 `dot_job` 查原 UUID。即使短时 404，也先核对中继与服务端记录保留情况。确需重试时，仅向同一中继带**原键和完全相同的请求参数**重发；HTTP 409 / `conflict` 表示同键参数不同，停止并查原单。`not_submitted` 表示本次未发送创建请求，例如版本过旧或恢复目录不可写。
+- **停止等待**：`timed_out`、`stopped_waiting`、`wait_error` 仅说明本地等待结束，`remoteStatus` 是最后一次观测。超时和宿主中止都不会自动发取消请求。`cancel_unknown` 也要用 `dot_job` 核实。
+- **本地恢复记录**：默认目录 `~/.dsh-dot-bridge/operations`，`stateDir` 可设为当前用户专用的绝对目录。插件按中继基址摘要分隔，POST 前落盘 UUID，后续保存时间、已知任务 ID 和最近观察到的状态，不存令牌、原始地址、任务或结果。它不是实时状态；按任务 ID 查询、取消后可能仍显示旧值，以中继为准。目录默认持续保留，清理前先保存需要的 ID；不同账号或 Profile 建议配置不同目录。
+- **401 / 403 或订阅不匹配**：核对凭据引用及 `ADMIN_TOKEN`，确认 URL 前缀、队列和 ChatGPT 中 **Dot MCP Server** 的订阅；不要把诊断变成重复派单。停用插件不会取消已派发任务。退回旧版前应核对未完成任务，避免旧客户端重派。
 
-## 快速安装与配置（2 分钟）
+## 协议与本地验证
 
-### 1. 安装插件
-
-- **GitHub 一键安装**：DSH → **插件 (Plugins)** → **添加插件** → 输入 `github:hartienyu/dsh-dot-bridge`。
-- **本地目录安装**：克隆仓库后在 DSH 中输入仓库目录绝对路径。
-
-### 2. 写入中继 `ADMIN_TOKEN` 到凭据文件
-
-将部署服务端时生成的 `ADMIN_TOKEN` 写入 `~/.dsh/.credentials.yaml`（不要明文写进 `cordis.patch.yml`）：
-
-```yaml
-version: 1
-refs:
-  DOT_MCP_ADMIN_TOKEN: 替换成你的中继ADMIN_TOKEN
-```
-
-### 3. 配置 `cordis.patch.yml`（或 DSH 插件设置页）
-
-```yaml
-- id: dot-bridge
-  name: dsh-dot-bridge
-  config:
-    mcpRelayUrl: https://your-domain.example.com/dot-mcp-REPLACE_WITH_RANDOM_HEX
-    mcpAdminTokenEnv: DOT_MCP_ADMIN_TOKEN
-    mcpQueue: default
-    defaultModel: gpt-6.3-astra
-    defaultReasoningEffort: ultra   # ultra | persistent | max | xhigh | high | medium | low | auto
-    defaultMode: subagent           # subagent | direct
-    defaultTimeoutSec: 600
-    maxOutputChars: 60000
-```
-
-### 4. 自检与使用
-
-1. **只读自检**：在 DSH 里调用 `dot_status`，看到 `MCP Events Relay: OK (..., subs=1)` 即就绪。
-2. **一键派单**：在任意对话里对 DSH 主模型说：
-   > 用 `dot_delegate` 把这个问题交给 Dot（GPT-6.3 Astra Ultra）深度分析，完成后汇总给我。
-
----
-
-## 工具说明
-
-- **`dot_status`**：只读检查中继 `/api/status` 连通性、Dot 活跃订阅数（`subs`）、凭据配置与最近 10 次调用记录。
-- **`dot_delegate`**：提交任务并长轮询等待结果；支持 `model`、`reasoning_effort`、`mode`、`queue`、`read_only`、`timeout_seconds` 和 `dry_run`。
-
-## 本地测试
+管理请求使用 `Authorization: Bearer <ADMIN_TOKEN>`。`GET /api/status` 预检后，`POST /api/jobs` 通过 `Idempotency-Key` 发送稳定 UUID，任务体包含 `task`、`queue`、`model`、`reasoning_effort`、`mode`、`read_only` 和稳定的 `metadata.source`。异步回执不依赖同步投递详情。读取使用 `GET /api/operations/:key`、`GET /api/jobs/:id` 和 `GET /api/jobs/:id?wait=1&timeout=N`，远端取消使用 `POST /api/jobs/:id/cancel`。
 
 ```bash
 npm run check
 npm test
+npm run doctor
 ```
 
-## 常见问题与回滚
+以上使用本地 Node.js、模拟 HTTP 和临时目录，无需真实中继或凭据。`npm run doctor` 默认只验证离线预览与工具/Skill 配套。需要主动检测自己的中继时，在受信任的进程环境中设置 `DOT_MCP_RELAY_URL`、`DOT_MCP_ADMIN_TOKEN`，可选 `DOT_MCP_QUEUE` 和 `DOT_MCP_STATE_DIR`，运行 `npm run doctor -- --relay`。该模式使用环境变量而非 DSH 凭据服务，只读查询状态，不派单；不兼容、目标队列无订阅或本地记录目录读取失败时退出码为 1。
 
-- **`subs=0`**：Dot 尚未订阅 `job.created` 或中继更换了域名，请按 [`dsh-dot-mcp-server`](https://github.com/hartienyu/dsh-dot-mcp-server) 说明重新发送订阅提示词。
-- **`401 Unauthorized`**：检查 `~/.dsh/.credentials.yaml` 中的 `DOT_MCP_ADMIN_TOKEN` 是否与服务端 `ADMIN_TOKEN` 一致。
-- **回滚**：在 DSH 插件列表停用或移除 `dsh-dot-bridge`，删除 `~/.dsh/.credentials.yaml` 中的 `DOT_MCP_ADMIN_TOKEN` 即可。
-
-## License
-
-MIT
+许可：[MIT](LICENSE)。

@@ -10,3 +10,4 @@
         defaultMode: subagent
         defaultTimeoutSec: 600
         maxOutputChars: 60000
+        stateDir: ''

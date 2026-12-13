@@ -1,435 +1,230 @@
-/**
- * dsh-dot-bridge — DeepSeek Harness Host plugin (v0.5.0)
- * Pure MCP Events relay client for delegating tasks to OpenAI Dot
- * (zero-approval, desktop-free cloud mode via self-hosted dsh-dot-mcp-server).
- */
-
-import { randomBytes } from 'node:crypto';
-import { BUILTIN_MODEL_ALIASES, normalizeModelSelection } from './lib/prompt.js';
-import { checkMcpRelayStatus, normalizeRelayUrl, submitAndWaitMcpJob } from './lib/mcp-relay.js';
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { normalizeModelSelection } from './lib/prompt.js';
+import { journalFor } from './lib/journal.js';
+import {
+  cancelMcpJob, checkMcpRelayStatus, lookupMcpJob, normalizeRelayUrl, requireCompatible,
+  safeError, submitMcpJob, validJobId, validOperationId, waitForJob,
+} from './lib/mcp-relay.js';
+import { bool, healthSummary, jobOutput, object, redactor, statusOutput, str, truncate } from './lib/output.js';
 
 export const name = 'dot-bridge';
 export const inject = ['tools'];
-const PLUGIN_VERSION = '0.5.0';
-const MAX_DIAGNOSTIC_HISTORY = 10;
+const VERSION = '0.6.0';
+const defaults = {
+  mcpRelayUrl: '', mcpAdminTokenEnv: 'DOT_MCP_ADMIN_TOKEN', mcpQueue: 'default',
+  defaultModel: 'gpt-6.3-astra', defaultReasoningEffort: 'ultra', defaultMode: 'subagent',
+  defaultTimeoutSec: 600, maxOutputChars: 60000, customAliases: {}, stateDir: '',
+};
+const z = (await import('@deepseek-ai/schemastery').catch(() => null))?.default;
+export const Config = z?.object({
+  mcpRelayUrl: z.string().default('').description('HTTPS relay base URL, including its private prefix; omit /api and /mcp.'),
+  mcpAdminTokenEnv: z.string().default(defaults.mcpAdminTokenEnv).description('DSH credential reference or environment variable name for ADMIN_TOKEN.'),
+  mcpQueue: z.string().default(defaults.mcpQueue).description('Queue subscribed to in Dot MCP Server.'),
+  defaultModel: z.string().default(defaults.defaultModel).description('Requested model (not guaranteed).'),
+  defaultReasoningEffort: z.string().default(defaults.defaultReasoningEffort).description('Requested reasoning effort.'),
+  defaultMode: z.union(['subagent', 'direct']).default(defaults.defaultMode),
+  defaultTimeoutSec: z.number().min(10).max(3600).default(defaults.defaultTimeoutSec),
+  maxOutputChars: z.number().min(2000).max(500000).default(defaults.maxOutputChars),
+  customAliases: z.dict(z.string()).default({}),
+  stateDir: z.string().default('').description('Absolute private directory for recovery IDs. Empty: ~/.dsh-dot-bridge/operations.'),
+});
 
-const schemasteryMod = await import('@deepseek-ai/schemastery').catch(() => null);
-const z = schemasteryMod?.default ?? schemasteryMod;
-
-export const Config = z && typeof z.object === 'function'
-  ? z.object({
-    mcpRelayUrl: z.string().default('')
-      .description('Base URL of your self-hosted dsh-dot-mcp-server (e.g. https://your-domain.example.com/dot-mcp-xxx).'),
-    mcpAdminTokenEnv: z.string().default('DOT_MCP_ADMIN_TOKEN')
-      .description('Credential / environment variable name holding the ADMIN_TOKEN for your MCP Events relay.'),
-    mcpQueue: z.string().default('default')
-      .description('Queue name subscribed by your OpenAI Dot (default: "default").'),
-    defaultModel: z.string().default('gpt-6.3-astra')
-      .description('Default Dot model (e.g. gpt-6.3-astra, gpt-6.2, o3, or auto).'),
-    defaultReasoningEffort: z.string().default('ultra')
-      .description('Default reasoning effort (e.g. ultra, persistent, max, xhigh, high, medium, low, auto).'),
-    defaultMode: z.union(['subagent', 'direct']).default('subagent')
-      .description('subagent: ask Dot to spawn a cloud native subagent; direct: ask Dot directly.'),
-    defaultTimeoutSec: z.number().min(10).max(3600).default(600)
-      .description('Default maximum wait time in seconds.'),
-    maxOutputChars: z.number().min(2000).max(500000).default(60000)
-      .description('Truncate overly long Dot responses above this character limit to protect context.'),
-    customAliases: z.dict(z.string()).default({})
-      .description('Optional shorthand model aliases, e.g. { "fast": "gpt-6.2" }.'),
-  })
-  : undefined;
-
-async function resolveSecret(ctx, envName, defaultKey) {
-  const keyName = (envName || defaultKey).trim();
-  const credentials = typeof ctx?.get === 'function' ? ctx.get('credentials') : ctx?.credentials;
-  if (credentials && typeof credentials.resolve === 'function') {
-    try {
-      const hit = await credentials.resolve(keyName);
-      if (hit?.value) return { value: hit.value, source: hit.source || 'dsh-credentials', keyName };
-    } catch {
-      // Fall back to process.env below.
-    }
-  }
-  const envValue = process.env[keyName];
-  if (envValue && envValue.trim()) {
-    return { value: envValue.trim(), source: 'env', keyName };
-  }
-  return { value: '', source: 'missing', keyName };
+async function secret(ctx, key) {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return { token: '', source: 'invalid reference' };
+  try {
+    const credentials = typeof ctx?.get === 'function' ? ctx.get('credentials') : ctx?.credentials;
+    const hit = await credentials?.resolve?.(key);
+    if (hit?.value?.trim()) return { token: hit.value.trim(), source: 'credentials' };
+  } catch { /* never propagate a credential provider's error text */ }
+  const token = process.env[key]?.trim() || '';
+  return { token, source: token ? 'env' : 'missing' };
 }
 
-function makePreviewTaskId() {
-  const ts = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);
-  const rand = randomBytes(4).toString('hex');
-  return `dry-${ts}-${rand}`;
+const operation = { type: 'string', description: 'Operation UUID. Reuse exactly on retry; omit on new submission to generate one.' };
+const timeout = { type: 'integer', description: 'Local wait budget, 10–3600 seconds. Stopping does not cancel a job.' };
+function duration(args, config) {
+  const n = args.timeout_seconds ?? config.defaultTimeoutSec;
+  if (!Number.isInteger(n) || n < 10 || n > 3600) throw new Error('timeout_seconds must be an integer from 10 to 3600.');
+  return n * 1000;
 }
-
-function truncateOutput(text, maxChars) {
-  const raw = String(text || '');
-  const limit = Math.max(2000, Number(maxChars) || 60000);
-  if (raw.length <= limit) {
-    return { text: raw, truncated: false };
-  }
-  const headLen = Math.floor(limit * 0.65);
-  const tailLen = Math.max(500, limit - headLen - 120);
-  const omitted = raw.length - headLen - tailLen;
-  return {
-    text: `${raw.slice(0, headLen)}\n\n... [${omitted} chars omitted by maxOutputChars=${limit}] ...\n\n${raw.slice(-tailLen)}`,
-    truncated: true,
-  };
+function ids(args) {
+  const { operation_id: operationId, job_id: jobId } = args;
+  if (operationId !== undefined && !validOperationId(operationId)) throw new Error('Expected operation_id UUID.');
+  if (jobId !== undefined && !validJobId(jobId)) throw new Error('Invalid job_id.');
+  return { ...(operationId && { operationId }), ...(jobId && { jobId }) };
 }
 
 export function createDotTools(ctx, rawConfig = {}, deps = {}) {
-  const config = {
-    mcpRelayUrl: '',
-    mcpAdminTokenEnv: 'DOT_MCP_ADMIN_TOKEN',
-    mcpQueue: 'default',
-    defaultModel: 'gpt-6.3-astra',
-    defaultReasoningEffort: 'ultra',
-    defaultMode: 'subagent',
-    defaultTimeoutSec: 600,
-    maxOutputChars: 60000,
-    customAliases: {},
-    ...rawConfig,
-  };
+  const config = { ...defaults, ...rawConfig };
+  const relayUrl = normalizeRelayUrl(config.mcpRelayUrl);
+  const journal = journalFor(relayUrl, deps.stateDir ?? config.stateDir);
+  const check = deps.checkMcpRelayImpl ?? checkMcpRelayStatus;
+  const max = Math.min(500000, Math.max(2000, Math.floor(config.maxOutputChars) || 60000));
+  async function clientFor(exec) {
+    const { token, source } = await secret(ctx, config.mcpAdminTokenEnv);
+    return { token, source, relayUrl, signal: exec?.signal, fetchImpl: deps.fetchImpl ?? fetch, clean: redactor(relayUrl, token) };
+  }
 
-  const fetchImpl = deps.fetchImpl ?? fetch;
-  const checkMcpRelayImpl = deps.checkMcpRelayImpl ?? checkMcpRelayStatus;
-  const submitMcpJobImpl = deps.submitMcpJobImpl ?? submitAndWaitMcpJob;
-
-  const recentRuns = [];
-  const recordRun = (entry) => {
-    recentRuns.unshift({ ts: new Date().toISOString(), ...entry });
-    if (recentRuns.length > MAX_DIAGNOSTIC_HISTORY) {
-      recentRuns.length = MAX_DIAGNOSTIC_HISTORY;
+  async function finish(client, job, meta, waitMs, start, warning = '') {
+    const { clean } = client;
+    const warnings = warning ? [warning] : [];
+    const save = async () => {
+      if (!meta.operationId || clean(job.id) !== job.id) return;
+      try { await journal.put(meta.operationId, job); }
+      catch { warnings.push('Local receipt update failed; retain the operation ID.'); }
+    };
+    await save();
+    let status = job.status;
+    if (waitMs && ['pending', 'claimed'].includes(job.status)) {
+      const result = await waitForJob(client, job, waitMs);
+      if (job.status !== result.job.status) {
+        job = result.job;
+        await save();
+      } else job = result.job;
+      status = result.stopped || job.status;
+      if (result.stopped) warnings.push(`${result.error || ''} Local wait ended; no cancellation sent. Use dot_job.`.trim());
     }
-  };
+    const jobId = clean(job.id);
+    return {
+      ...meta, status, remoteStatus: job.status, jobId, taskId: jobId, elapsedMs: Date.now() - start,
+      ...(job.model && !meta.model && { model: clean(job.model).slice(0, 128) }),
+      ...(job.reasoning_effort && !meta.reasoningEffort && { reasoningEffort: clean(job.reasoning_effort).slice(0, 64) }),
+      ...(job.actual_model && { reportedModel: clean(job.actual_model).slice(0, 128) }),
+      ...(job.actual_reasoning_effort && { reportedReasoningEffort: clean(job.actual_reasoning_effort).slice(0, 64) }),
+      ...(job.notes && { notes: clean(job.notes).slice(0, 2000) }),
+      ...truncate(clean(job.result), max),
+      ...(warnings.length && { warning: warnings.join(' ') }),
+    };
+  }
 
   const dotDelegateTool = {
     name: 'dot_delegate',
-    description:
-      'Delegate a task to OpenAI Dot via your self-hosted MCP Events relay (dsh-dot-mcp-server). '
-      + 'Runs in zero-approval, desktop-free cloud mode and supports all Dot models and reasoning efforts '
-      + '(including gpt-6.3-astra with ultra/persistent, gpt-6.2, o3, or auto). '
-      + 'Use dry_run: true to preview the request payload without dispatching.',
-    parameters: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['task'],
-      properties: {
-        task: {
-          type: 'string',
-          description: 'Complete, self-contained task instruction for OpenAI Dot.',
-        },
-        model: {
-          type: 'string',
-          description: 'Any model supported by OpenAI Dot (e.g. "gpt-6.3-astra", "gpt-6.2", "gpt-6.1-sol", "o3", or "auto").',
-        },
-        reasoning_effort: {
-          type: 'string',
-          description: 'Reasoning effort (e.g. "ultra", "persistent", "max", "xhigh", "high", "medium", "low", "none", or "auto").',
-        },
-        mode: {
-          type: 'string',
-          enum: ['subagent', 'direct'],
-          description: 'subagent: ask Dot to spawn a native cloud subagent; direct: ask Dot directly.',
-        },
-        queue: {
-          type: 'string',
-          description: 'Optional queue name override (defaults to plugin mcpQueue, usually "default").',
-        },
-        read_only: {
-          type: 'boolean',
-          description: 'If true (default), instruct Dot not to modify files or call external Codex CLI.',
-        },
-        timeout_seconds: {
-          type: 'integer',
-          description: 'Max wait time in seconds (10-3600). Defaults to plugin defaultTimeoutSec.',
-        },
-        dry_run: {
-          type: 'boolean',
-          description: 'If true, preview the resolved relay URL, queue, model, and task payload without dispatching.',
-        },
-      },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['status', 'taskId', 'queue', 'model', 'reasoningEffort', 'mode'],
-        properties: {
-          status: { type: 'string' },
-          taskId: { type: 'string' },
-          queue: { type: 'string' },
-          relayUrl: { type: 'string' },
-          model: { type: 'string' },
-          reasoningEffort: { type: 'string' },
-          displayLabel: { type: 'string' },
-          actualModel: { type: 'string' },
-          actualReasoningEffort: { type: 'string' },
-          mode: { type: 'string' },
-          elapsedMs: { type: 'integer' },
-          truncated: { type: 'boolean' },
-          content: { type: 'string' },
-          notes: { type: 'string' },
-          warning: { type: 'string' },
-        },
-      },
-      render(_args, value) {
-        if (value.status === 'dry_run') {
-          return [{
-            type: 'text',
-            text: [
-              `[dry_run] taskId=${value.taskId} | relay=${value.relayUrl || '(not configured)'} | queue=${value.queue}`,
-              `Model (requested): ${value.displayLabel || value.model} | Mode: ${value.mode}`,
-              '',
-              value.content || '',
-            ].join('\n'),
-          }];
-        }
-        const actualPart = value.actualModel
-          ? ` | actual=${value.actualModel}${value.actualReasoningEffort ? ` ${value.actualReasoningEffort}` : ''}`
-          : '';
-        return [{
-          type: 'text',
-          text: [
-            `[Dot status=${value.status} | transport=mcp | requested=${value.displayLabel || value.model}${actualPart} | ${Math.round((value.elapsedMs || 0) / 1000)}s]`,
-            ...(value.warning ? [`Warning: ${value.warning}`] : []),
-            ...(value.notes ? [`Notes: ${value.notes}`] : []),
-            '',
-            value.content || '',
-          ].join('\n'),
-        }];
-      },
-    },
+    description: 'Send a self-contained task to OpenAI Dot via MCP Events. May consume quota or require approval. Return operationId and jobId to the user; recover with dot_job, never blind-resubmit.',
+    parameters: object({
+      task: { type: 'string', description: 'Task shared with the relay and Dot. No secrets.' },
+      model: { type: 'string', description: 'Requested model or alias, e.g. auto.' },
+      reasoning_effort: { type: 'string', description: 'Requested reasoning effort, e.g. high.' },
+      mode: { type: 'string', enum: ['subagent', 'direct'] }, queue: str,
+      read_only: { type: 'boolean', description: 'Request read-only behavior (default true); not enforced isolation.' },
+      operation_id: operation, timeout_seconds: timeout,
+      wait: { type: 'boolean', description: 'Wait for the result (default true); false returns the receipt.' },
+      dry_run: { type: 'boolean', description: 'Preview settings and generate a reusable UUID offline, without sending the task.' },
+    }, ['task']),
+    output: jobOutput,
     async execute(args, exec) {
-      if (!args.task || !String(args.task).trim()) {
-        throw new Error('task must be a non-empty string.');
-      }
-
-      const relayUrl = normalizeRelayUrl(config.mcpRelayUrl);
-      const queue = String(args.queue || config.mcpQueue || 'default').trim() || 'default';
-      const mode = args.mode || config.defaultMode || 'subagent';
+      const start = Date.now();
+      if (typeof args.task !== 'string' || !args.task.trim()) throw new Error('Expected non-empty task.');
+      const operationId = ids(args).operationId || randomUUID();
+      const waitMs = duration(args, config);
+      const mode = args.mode ?? config.defaultMode;
+      if (!['subagent', 'direct'].includes(mode)) throw new Error('Invalid mode.');
+      const queue = (args.queue || config.mcpQueue).trim() || 'default';
+      const selection = normalizeModelSelection({ ...config, model: args.model, reasoningEffort: args.reasoning_effort });
       const readOnly = args.read_only !== false;
-      const selection = normalizeModelSelection({
-        model: args.model,
-        reasoningEffort: args.reasoning_effort,
-        defaultModel: config.defaultModel,
-        defaultReasoningEffort: config.defaultReasoningEffort,
-        customAliases: config.customAliases,
-      });
-
       if (args.dry_run) {
-        return {
-          status: 'dry_run',
-          taskId: makePreviewTaskId(),
-          queue,
-          relayUrl,
-          model: selection.model,
-          reasoningEffort: selection.reasoningEffort,
-          displayLabel: selection.displayLabel,
-          mode,
-          content: String(args.task),
-        };
+        const clean = redactor(relayUrl);
+        return { status: 'dry_run', operationId, queue: clean(queue), mode, readOnly, model: clean(selection.model),
+          reasoningEffort: clean(selection.reasoningEffort), displayLabel: clean(selection.displayLabel) };
       }
-
-      if (!relayUrl) {
-        throw new Error('Missing mcpRelayUrl. Deploy dsh-dot-mcp-server and set mcpRelayUrl in plugin config.');
+      const client = await clientFor(exec);
+      const { clean } = client;
+      const meta = { operationId, queue: clean(queue), mode, readOnly, model: clean(selection.model),
+        reasoningEffort: clean(selection.reasoningEffort), displayLabel: clean(selection.displayLabel) };
+      try { await requireCompatible(client, check); }
+      catch (err) { return { ...meta, status: 'not_submitted', warning: safeError(err) }; }
+      try { await journal.put(operationId); }
+      catch { return { ...meta, status: 'not_submitted', warning: 'Recovery journal unavailable; check stateDir permissions.' }; }
+      if (exec?.signal?.aborted) return { ...meta, status: 'not_submitted', warning: 'Stopped before submission.' };
+      let receipt;
+      try {
+        receipt = await submitMcpJob(client, operationId, {
+          queue, task: args.task, model: selection.model, reasoning_effort: selection.reasoningEffort,
+          mode, read_only: readOnly, metadata: { source: 'dsh-dot-bridge' },
+        });
+      } catch (err) {
+        if (err.status === 409) return { ...meta, status: 'conflict', warning: 'HTTP 409: key used with different parameters. Query dot_job by operation_id.' };
+        return { ...meta, status: 'submission_unknown', warning: `${safeError(err)} Query dot_job by operation_id. Retry only with the same UUID and identical parameters.` };
       }
-      const tokenSecret = await resolveSecret(ctx, config.mcpAdminTokenEnv, 'DOT_MCP_ADMIN_TOKEN');
-      if (!tokenSecret.value) {
-        throw new Error(`Missing MCP relay admin token in credential/env "${tokenSecret.keyName}".`);
+      const { job, replayed, queuedDeliveries } = receipt;
+      const idle = job.status === 'pending' && queuedDeliveries === 0;
+      return finish(client, job, { ...meta, replayed, queuedDeliveries }, args.wait === false || idle ? 0 : waitMs, start,
+        idle ? 'No delivery queued by this request. Check dot_status and dot_job; do not resubmit blindly.' : '');
+    },
+  };
+
+  const dotJobTool = {
+    name: 'dot_job', description: 'Read a Dot result or resume waiting without submitting. Provide exactly one ID.',
+    parameters: object({ job_id: str, operation_id: operation, wait: { type: 'boolean', description: 'Long-poll if pending or claimed (default false).' }, timeout_seconds: timeout }),
+    output: jobOutput,
+    async execute(args, exec) {
+      const start = Date.now(), key = ids(args);
+      if (Object.keys(key).length !== 1) throw new Error('Provide exactly one of job_id and operation_id.');
+      const waitMs = duration(args, config);
+      const client = await clientFor(exec);
+      let job;
+      try { job = await lookupMcpJob(client, key); }
+      catch (err) {
+        return { ...key, status: err.status === 404 ? 'not_found' : 'lookup_error',
+          warning: `${safeError(err)} No job created here. For uncertain writes keep the original operation_id.` };
       }
+      return finish(client, job, key, args.wait ? waitMs : 0, start);
+    },
+  };
 
-      const timeoutSec = Math.min(Math.max(Number(args.timeout_seconds || config.defaultTimeoutSec || 600), 10), 3600);
-      const outcome = await submitMcpJobImpl({
-        relayUrl,
-        token: tokenSecret.value,
-        queue,
-        task: String(args.task),
-        model: selection.model,
-        reasoningEffort: selection.reasoningEffort,
-        mode,
-        readOnly,
-        metadata: { source: 'dsh-dot-bridge', version: PLUGIN_VERSION },
-        timeoutMs: timeoutSec * 1000,
-        signal: exec?.signal,
-        fetchImpl,
-      });
-
-      const { text: finalContent, truncated } = truncateOutput(outcome.content || '', config.maxOutputChars);
-      const elapsedMs = Math.round(outcome.elapsedMs || 0);
-      const status = outcome.status || 'completed';
-      const taskId = outcome.jobId || makePreviewTaskId();
-
-      recordRun({
-        taskId,
-        queue,
-        model: selection.model,
-        reasoningEffort: selection.reasoningEffort,
-        actualModel: outcome.actualModel || '',
-        status,
-        elapsedMs,
-      });
-
-      return {
-        status,
-        taskId,
-        queue,
-        relayUrl,
-        model: selection.model,
-        reasoningEffort: selection.reasoningEffort,
-        displayLabel: selection.displayLabel,
-        ...(outcome.actualModel ? { actualModel: outcome.actualModel } : {}),
-        ...(outcome.actualReasoningEffort ? { actualReasoningEffort: outcome.actualReasoningEffort } : {}),
-        mode,
-        elapsedMs,
-        ...(truncated ? { truncated: true } : {}),
-        content: finalContent,
-        ...(outcome.notes ? { notes: outcome.notes } : {}),
-        ...(outcome.warning ? { warning: outcome.warning } : {}),
-      };
+  const dotCancelTool = {
+    name: 'dot_cancel', description: 'Request remote job cancellation only on explicit user request. Not needed to stop local waiting. Does not undo work.',
+    parameters: object({ job_id: str, confirm: { type: 'boolean', description: 'Must be true after explicit user instruction.' } }, ['job_id', 'confirm']),
+    output: jobOutput,
+    async execute(args, exec) {
+      const start = Date.now(), { jobId } = ids(args);
+      if (!jobId || args.confirm !== true) throw new Error('Explicit confirmation and job_id required.');
+      const client = await clientFor(exec);
+      try { await requireCompatible(client, check); }
+      catch (err) { return { jobId, status: 'cancel_not_sent', warning: safeError(err) }; }
+      let job;
+      try { job = await cancelMcpJob(client, jobId); }
+      catch (err) { return { jobId, status: 'cancel_unknown', warning: `${safeError(err)} Query dot_job; cancellation not confirmed.` }; }
+      return finish(client, job, {}, 0, start, job.status === 'cancelled' ? '' : 'Relay did not report cancelled.');
     },
   };
 
   const dotStatusTool = {
-    name: 'dot_status',
-    description:
-      'Read-only health check for dsh-dot-bridge: checks self-hosted MCP Events relay (/api/status and active Dot subscriptions), '
-      + 'credential configuration, default model/reasoning settings, aliases, and recent runs without leaking secrets or messaging Dot.',
-    parameters: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        check_mcp: {
-          type: 'boolean',
-          description: 'Run read-only GET /api/status check on the configured MCP Events relay (default true).',
-        },
-      },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        required: [
-          'version', 'mcpConfigured', 'mcpTokenConfigured', 'mcpTokenSource', 'mcpTokenEnv',
-          'mcpQueue', 'defaultModel', 'defaultReasoningEffort', 'defaultMode', 'builtinAliases',
-        ],
-        properties: {
-          version: { type: 'string' },
-          mcpConfigured: { type: 'boolean' },
-          mcpRelayUrl: { type: 'string' },
-          mcpTokenConfigured: { type: 'boolean' },
-          mcpTokenSource: { type: 'string' },
-          mcpTokenEnv: { type: 'string' },
-          mcpQueue: { type: 'string' },
-          mcpReachable: { type: 'boolean' },
-          mcpService: { type: 'string' },
-          mcpVersion: { type: 'string' },
-          mcpSubscriptionCount: { type: 'integer' },
-          mcpError: { type: 'string' },
-          defaultModel: { type: 'string' },
-          defaultReasoningEffort: { type: 'string' },
-          defaultMode: { type: 'string' },
-          builtinAliases: { type: 'array', items: { type: 'string' } },
-          recentRuns: {
-            type: 'array',
-            items: {
-              type: 'object',
-              additionalProperties: false,
-              properties: {
-                ts: { type: 'string' },
-                taskId: { type: 'string' },
-                queue: { type: 'string' },
-                model: { type: 'string' },
-                reasoningEffort: { type: 'string' },
-                actualModel: { type: 'string' },
-                status: { type: 'string' },
-                elapsedMs: { type: 'integer' },
-              },
-            },
-          },
-        },
-      },
-      render(_args, value) {
-        const relayLine = !value.mcpConfigured
-          ? 'NOT configured (set mcpRelayUrl and DOT_MCP_ADMIN_TOKEN)'
-          : value.mcpReachable === undefined
-            ? `configured (url=${value.mcpRelayUrl}, queue=${value.mcpQueue}, token=${value.mcpTokenSource}, not checked)`
-            : value.mcpReachable
-              ? `OK (url=${value.mcpRelayUrl}, queue=${value.mcpQueue}, subs=${value.mcpSubscriptionCount ?? 0}, service=${value.mcpService || 'ok'})`
-              : `FAILED (${value.mcpError})`;
-
-        const lines = [
-          `dsh-dot-bridge v${value.version} status (read-only, MCP Events):`,
-          `- MCP Events Relay: ${relayLine}`,
-          `- Token (${value.mcpTokenEnv}): ${value.mcpTokenConfigured ? `configured (${value.mcpTokenSource})` : 'NOT configured'}`,
-          `- Default model: ${value.defaultModel} | Reasoning: ${value.defaultReasoningEffort} | Mode: ${value.defaultMode}`,
-          `- Built-in aliases: ${value.builtinAliases.join(', ')}`,
-        ];
-        if (Array.isArray(value.recentRuns) && value.recentRuns.length > 0) {
-          lines.push(`- Recent runs (${value.recentRuns.length}):`);
-          for (const r of value.recentRuns) {
-            lines.push(`  * ${r.taskId}: ${r.status} (${r.model} ${r.reasoningEffort}, ${Math.round(r.elapsedMs / 1000)}s)`);
-          }
-        }
-        return [{ type: 'text', text: lines.join('\n') }];
-      },
-    },
-    async execute(args, exec) {
-      const relayUrl = normalizeRelayUrl(config.mcpRelayUrl);
-      const tokenSecret = await resolveSecret(ctx, config.mcpAdminTokenEnv, 'DOT_MCP_ADMIN_TOKEN');
-      const mcpConfigured = Boolean(relayUrl && tokenSecret.value);
-
+    name: 'dot_status', description: 'Diagnose relay compatibility, queue subscriptions, outbox counts and recent recovery IDs. No job submission.',
+    parameters: object({ check_mcp: { type: 'boolean', description: 'Check the relay (default true); false for local diagnostics only.' }, queue: str }),
+    output: statusOutput,
+    async execute(args = {}, exec) {
+      const client = await clientFor(exec);
+      const { clean, token, source } = client;
+      const queue = (args.queue || config.mcpQueue).trim() || 'default';
       const result = {
-        version: PLUGIN_VERSION,
-        mcpConfigured,
-        ...(relayUrl ? { mcpRelayUrl: relayUrl } : {}),
-        mcpTokenConfigured: Boolean(tokenSecret.value),
-        mcpTokenSource: tokenSecret.source,
-        mcpTokenEnv: tokenSecret.keyName,
-        mcpQueue: config.mcpQueue || 'default',
-        defaultModel: config.defaultModel,
-        defaultReasoningEffort: config.defaultReasoningEffort,
-        defaultMode: config.defaultMode,
-        builtinAliases: Object.keys(BUILTIN_MODEL_ALIASES),
-        ...(recentRuns.length > 0 ? { recentRuns: [...recentRuns] } : {}),
+        version: VERSION, mcpConfigured: Boolean(relayUrl && token), mcpTokenConfigured: Boolean(token),
+        mcpTokenSource: source, mcpQueue: clean(queue), defaultModel: clean(config.defaultModel),
+        defaultReasoningEffort: clean(config.defaultReasoningEffort), defaultMode: clean(config.defaultMode),
       };
-
-      if (args.check_mcp !== false && mcpConfigured) {
-        try {
-          const status = await checkMcpRelayImpl({
-            relayUrl,
-            token: tokenSecret.value,
-            timeoutMs: 12000,
-            signal: exec?.signal,
-            fetchImpl,
-          });
-          result.mcpReachable = Boolean(status.ok);
-          if (status.service) result.mcpService = status.service;
-          if (status.version) result.mcpVersion = status.version;
-          result.mcpSubscriptionCount = Number(status.subscriptionCount ?? 0);
-        } catch (err) {
-          result.mcpReachable = false;
-          result.mcpError = err instanceof Error ? err.message : String(err);
-        }
+      if (relayUrl) {
+        try { result.recentRuns = await journal.recent(); }
+        catch { result.journalError = 'Local recovery journal unreadable.'; }
       }
-
+      if (!result.mcpConfigured) result.mcpError = 'Check HTTPS mcpRelayUrl and ADMIN_TOKEN reference.';
+      else if (args.check_mcp !== false) {
+        try { Object.assign(result, healthSummary(await check(client), queue, clean)); }
+        catch (err) { result.mcpReachable = false; result.mcpError = safeError(err); }
+      }
       return result;
     },
   };
-
-  return { dotDelegateTool, dotStatusTool };
+  return { dotDelegateTool, dotStatusTool, dotJobTool, dotCancelTool };
 }
 
 export function apply(ctx, config = {}) {
-  const { dotDelegateTool, dotStatusTool } = createDotTools(ctx, config);
-  ctx.effect(() => {
-    const disposeDelegate = ctx.tools.register(dotDelegateTool);
-    const disposeStatus = ctx.tools.register(dotStatusTool);
-    ctx.logger?.info?.(`${name}: registered dot_delegate and dot_status tools (v${PLUGIN_VERSION})`);
-    return () => {
-      disposeStatus?.();
-      disposeDelegate?.();
-    };
+  for (const tool of Object.values(createDotTools(ctx, config))) ctx.effect(() => ctx.tools.register(tool));
+  ctx.inject?.(['skills'], scope => {
+    const content = readFileSync(new URL('./skills/dot-bridge/SKILL.md', import.meta.url), 'utf8');
+    scope.effect(() => scope.skills.register({
+      name: 'dot-bridge', source: 'runtime',
+      description: '用户要求通过 Dot MCP Server 委派、查回、取消任务或排查中继时使用。',
+      content: content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, ''),
+    }));
   });
 }
