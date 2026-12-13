@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Dot bridge (Self-hosted MCP Events Relay / Email / Slack)",
-    "description": "Delegates DeepSeek Harness tasks to OpenAI Dot via a self-hosted MCP Events relay (preferred, zero-approval desktop-free cloud mode), Dot Email (SMTP + IMAP), or Slack Background CDP, supporting GPT-6.3 Astra Ultra/Persistent and all Dot models."
+    "title": "Dot bridge (MCP Events Relay)",
+    "description": "Delegates DeepSeek Harness tasks to OpenAI Dot via a self-hosted MCP Events relay (dsh-dot-mcp-server) in zero-approval, desktop-free cloud mode, supporting GPT-6.3 Astra Ultra/Persistent and all Dot models."
   }
 }

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Dot 桥接（自建 MCP Events 中继 / Email / Slack）",
-    "description": "通过自建 MCP Events 中继（首选，免开 ChatGPT 桌面版、零审批云端回传）、Dot Email（SMTP/IMAP）或 Slack 后台浏览器 (CDP)，将 DeepSeek Harness 任务委派给 OpenAI Dot（支持 GPT-6.3 Astra Ultra/Persistent 等全部模型）。"
+    "title": "Dot 桥接（MCP Events 中继）",
+    "description": "通过自建 MCP Events 中继（dsh-dot-mcp-server），以零审批、免开 ChatGPT 桌面版的纯云端模式将 DeepSeek Harness 任务委派给 OpenAI Dot（支持 GPT-6.3 Astra Ultra/Persistent 等全部模型）。"
   }
 }

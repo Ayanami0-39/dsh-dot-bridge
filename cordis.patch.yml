@@ -2,37 +2,11 @@
     - id: dot-bridge
       name: dsh-dot-bridge
       config:
-        transport: auto
         mcpRelayUrl: ''
         mcpAdminTokenEnv: DOT_MCP_ADMIN_TOKEN
         mcpQueue: default
-        dotEmail: ''
-        smtpHost: ''
-        smtpPort: 465
-        smtpSecure: true
-        smtpProxy: ''
-        smtpUser: ''
-        smtpPassEnv: DOT_SMTP_PASS
-        emailFrom: ''
-        imapHost: ''
-        imapPort: 993
-        imapSecure: true
-        imapMailbox: INBOX
-        imapPollIntervalSec: 8
-        cdpUrl: http://127.0.0.1:9222
-        tokenEnv: SLACK_USER_TOKEN
-        channelId: ''
-        dotUserId: ''
-        dotBotId: ''
-        dotMention: ''
-        allowChannelOverride: false
-        strictDoneMarker: true
         defaultModel: gpt-6.3-astra
         defaultReasoningEffort: ultra
-        defaultExecution: auto
         defaultMode: subagent
-        defaultDelivery: auto
         defaultTimeoutSec: 600
-        handoffSubdir: .dsh-dot-bridge
-        cleanupHandoff: false
         maxOutputChars: 60000
