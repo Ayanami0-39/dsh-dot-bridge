@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Dot 桥接（MCP Events 中继）",
-    "description": "通过自建 MCP Events 中继（0.2.0+）向 OpenAI Dot 派单、恢复结果、请求取消并诊断订阅。模型可用性、审批和额度以账号及平台规则为准。"
+    "description": "通过 MCP Events 中继 0.4.0 管理云端代理和本地 Codex 线程，支持绑定、续接和单次派单。模型可用性、审批和额度以账号及平台规则为准。"
   }
 }

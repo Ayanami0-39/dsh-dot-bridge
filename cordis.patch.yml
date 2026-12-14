@@ -6,7 +6,7 @@
         mcpAdminTokenEnv: DOT_MCP_ADMIN_TOKEN
         mcpQueue: default
         defaultModel: gpt-6.3-astra
-        defaultReasoningEffort: ultra
+        defaultReasoningEffort: xhigh
         defaultMode: subagent
         defaultTimeoutSec: 600
         maxOutputChars: 60000

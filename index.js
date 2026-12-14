@@ -4,16 +4,16 @@ import { normalizeModelSelection } from './lib/prompt.js';
 import { journalFor } from './lib/journal.js';
 import {
   cancelMcpJob, checkMcpRelayStatus, lookupMcpJob, normalizeRelayUrl, requireCompatible,
-  safeError, submitMcpJob, validJobId, validOperationId, waitForJob,
+  request, safeError, submitMcpJob, validJobId, validOperationId, waitForJob,
 } from './lib/mcp-relay.js';
 import { bool, healthSummary, jobOutput, object, redactor, statusOutput, str, truncate } from './lib/output.js';
 
 export const name = 'dot-bridge';
 export const inject = ['tools'];
-const VERSION = '0.6.1';
+const VERSION = '0.8.0';
 const defaults = {
   mcpRelayUrl: '', mcpAdminTokenEnv: 'DOT_MCP_ADMIN_TOKEN', mcpQueue: 'default',
-  defaultModel: 'gpt-6.3-astra', defaultReasoningEffort: 'ultra', defaultMode: 'subagent',
+  defaultModel: 'gpt-6.3-astra', defaultReasoningEffort: 'xhigh', defaultMode: 'subagent',
   defaultTimeoutSec: 600, maxOutputChars: 60000, customAliases: {}, stateDir: '',
 };
 const z = (await import('@deepseek-ai/schemastery').catch(() => null))?.default;
@@ -87,7 +87,7 @@ export function createDotTools(ctx, rawConfig = {}, deps = {}) {
     }
     const jobId = clean(job.id);
     return {
-      ...meta, status, remoteStatus: job.status, jobId, taskId: jobId, elapsedMs: Date.now() - start,
+      ...meta, ...(job.session && {team:clean(job.session.team),turn:job.session.turn,model:clean(job.model),reasoningEffort:clean(job.reasoning_effort),readOnly:job.read_only}), status, remoteStatus: job.status, jobId, taskId: jobId, elapsedMs: Date.now() - start,
       ...(job.model && !meta.model && { model: clean(job.model).slice(0, 128) }),
       ...(job.reasoning_effort && !meta.reasoningEffort && { reasoningEffort: clean(job.reasoning_effort).slice(0, 64) }),
       ...(job.actual_model && { reportedModel: clean(job.actual_model).slice(0, 128) }),
@@ -100,11 +100,11 @@ export function createDotTools(ctx, rawConfig = {}, deps = {}) {
 
   const dotDelegateTool = {
     name: 'dot_delegate',
-    description: 'Send a self-contained task to OpenAI Dot via MCP Events. May consume quota or require approval. Return operationId and jobId to the user; recover with dot_job, never blind-resubmit.',
+    description: 'One-shot only. Omit model and reasoning_effort unless explicitly requested (defaults gpt-6.3-astra / xhigh). Send a self-contained task to OpenAI Dot via MCP Events. May consume quota or require approval. Return operationId and jobId to the user; recover with dot_job, never blind-resubmit.',
     parameters: object({
       task: { type: 'string', description: 'Task shared with the relay and Dot. No secrets.' },
       model: { type: 'string', description: 'Requested model or alias, e.g. auto.' },
-      reasoning_effort: { type: 'string', description: 'Requested reasoning effort, e.g. high.' },
+      reasoning_effort: { type: 'string', description: 'Omit unless user explicitly requests a level. Default xhigh.' },
       mode: { type: 'string', enum: ['subagent', 'direct'] }, queue: str,
       read_only: { type: 'boolean', description: 'Request read-only behavior (default true); not enforced isolation.' },
       operation_id: operation, timeout_seconds: timeout,
@@ -112,7 +112,9 @@ export function createDotTools(ctx, rawConfig = {}, deps = {}) {
       dry_run: { type: 'boolean', description: 'Preview settings and generate a reusable UUID offline, without sending the task.' },
     }, ['task']),
     output: jobOutput,
-    async execute(args, exec) {
+    execute(args, exec) { return submit(args,exec); },
+  };
+  async function submit(args,exec,session) {
       const start = Date.now();
       if (typeof args.task !== 'string' || !args.task.trim()) throw new Error('Expected non-empty task.');
       const operationId = ids(args).operationId || randomUUID();
@@ -131,7 +133,7 @@ export function createDotTools(ctx, rawConfig = {}, deps = {}) {
       const { clean } = client;
       const meta = { operationId, queue: clean(queue), mode, readOnly, model: clean(selection.model),
         reasoningEffort: clean(selection.reasoningEffort), displayLabel: clean(selection.displayLabel) };
-      try { await requireCompatible(client, check); }
+      try { await requireCompatible(client, check, Boolean(session)); }
       catch (err) { return { ...meta, status: 'not_submitted', warning: safeError(err) }; }
       try { await journal.put(operationId); }
       catch { return { ...meta, status: 'not_submitted', warning: 'Recovery journal unavailable; check stateDir permissions.' }; }
@@ -140,9 +142,10 @@ export function createDotTools(ctx, rawConfig = {}, deps = {}) {
       try {
         receipt = await submitMcpJob(client, operationId, {
           queue, task: args.task, model: selection.model, reasoning_effort: selection.reasoningEffort,
-          mode, read_only: readOnly, metadata: { source: 'dsh-dot-bridge' },
+          ...(session && {session}), mode, read_only: readOnly, metadata: { source: 'dsh-dot-bridge' },
         });
       } catch (err) {
+        if (session && [400,404,409].includes(err.status)) return {...meta,team:session.team,status:err.status===409?'conflict':'not_submitted',warning:'Check dot_list for an existing, busy or closed team, unknown alias or operation conflict. Do not blindly retry.'};
         if (err.status === 409) return { ...meta, status: 'conflict', warning: 'HTTP 409: key used with different parameters. Query dot_job by operation_id.' };
         return { ...meta, status: 'submission_unknown', warning: `${safeError(err)} Query dot_job by operation_id. Retry only with the same UUID and identical parameters.` };
       }
@@ -150,8 +153,7 @@ export function createDotTools(ctx, rawConfig = {}, deps = {}) {
       const idle = job.status === 'pending' && queuedDeliveries === 0;
       return finish(client, job, { ...meta, replayed, queuedDeliveries }, args.wait === false || idle ? 0 : waitMs, start,
         idle ? 'No delivery queued by this request. Check dot_status and dot_job; do not resubmit blindly.' : '');
-    },
-  };
+  }
 
   const dotJobTool = {
     name: 'dot_job', description: 'Read a Dot result or resume waiting without submitting. Provide exactly one ID.',
@@ -214,7 +216,82 @@ export function createDotTools(ctx, rawConfig = {}, deps = {}) {
       return result;
     },
   };
-  return { dotDelegateTool, dotStatusTool, dotJobTool, dotCancelTool };
+  const teamName = {type:'string',pattern:'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$'};
+  const deviceSchema={type:'string',description:'Connected computer display name, required for local tasks.'};
+  const validDevice=d=>typeof d==='string' && /^[\p{L}\p{N}][\p{L}\p{N} _.-]{0,63}$/u.test(d) && d===d.trim();
+  const dotAttachTool={
+    name:'dot_attach',
+    description:'Register an existing Local Codex Task by thread UUID and device with user consent. No task is sent. First successful follow-up confirms the binding via Dot.',
+    parameters:object({team:teamName,agent:teamName,thread_id:str,device:deviceSchema,confirm:bool,queue:str,read_only:bool},['team','agent','thread_id','device','confirm']),
+    output:jobOutput,
+    async execute(args,exec) {
+      const {team,agent,thread_id,device,confirm}=args;
+      if(confirm!==true || ![team,agent].every(x=>typeof x==='string' && new RegExp(teamName.pattern).test(x)) ||
+          !validDevice(device) || typeof thread_id!=='string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(thread_id))
+        throw Error('Expected confirmation, team, alias, device and thread UUID.');
+      const client=await clientFor(exec);
+      try {
+        await requireCompatible(client,check,true);
+        const body={team,agent,thread_id,device,confirm,queue:(args.queue||config.mcpQueue).trim(),read_only:args.read_only!==false};
+        const data=await request(client,'teams/attach',{method:'POST',body});
+        return {status:'attached',team,content:client.clean(JSON.stringify(data.teams))};
+      } catch(err) {
+        return {status:err.status===409?'conflict':'attach_unconfirmed',warning:safeError(err)+' Check dot_list before retrying.'};
+      }
+    }
+  };
+  function dispatch(action) {
+    const spawn=action==='spawn';
+    const key=spawn?'agents':'tasks';
+    const alias=spawn?'name':'agent';
+    return {
+      name: 'dot_'+action,
+      description: spawn
+        ? 'Start a persistent team of 1-8 agents. cloud (default) uses Dot subagents. local starts a Local Codex Task on an explicitly named connected device. Use independent tasks. Defaults gpt-6.3-astra and xhigh. Omit overrides unless explicitly requested. May consume quota.'
+        : 'Send new instructions to existing aliases in a team. No replacements. May consume quota. Check dot_list first.',
+      parameters:object({team:teamName,[key]:{type:'array',minItems:1,maxItems:8,items:object({[alias]:teamName,task:str,...(spawn && {environment:{type:'string',enum:['cloud','local']},device:deviceSchema})},[alias,'task'])},
+        ...(spawn && {model:str,reasoning_effort:str}),queue:str,operation_id:operation,wait:bool,timeout_seconds:timeout,read_only:bool,dry_run:bool},['team',key]),
+      output:jobOutput,
+      async execute(args,exec) {
+        const valid=x=>typeof x==='string' && new RegExp(teamName.pattern).test(x);
+        if(!valid(args.team)||!Array.isArray(args[key])||!args[key].length||args[key].length>8) throw Error('Expected a team and 1-8 tasks.');
+        const tasks=args[key].map(x=>{
+          if(!valid(x?.[alias])||typeof x.task!=='string'||!x.task.trim()||x.task.length>24000) throw Error('Invalid alias or task.');
+          if(!spawn && (x.device!==undefined||x.environment!==undefined||x.target!==undefined))throw Error('Follow-up targets are resolved by the relay.');
+          if(spawn && (x.environment==='local' ? !validDevice(x.device) :
+            (x.environment!==undefined && x.environment!=='cloud') || x.device!==undefined))throw Error('Use local with an explicit device, or cloud without a device.');
+          return {agent:x[alias],task:x.task,...(spawn && x.environment==='local' && {environment:'local',device:x.device})};
+        });
+        if(new Set(tasks.map(x=>x.agent)).size!==tasks.length)throw Error('Duplicate alias.');
+        const session={action,team:args.team,tasks};
+        const receipt=await submit({...args,task:action+' '+args.team,mode:'direct',wait:args.wait??false},exec,session);
+        if(!spawn && args.dry_run){delete receipt.model;delete receipt.reasoningEffort;receipt.displayLabel='Inherit registered team settings';}
+        return {...receipt,team:args.team};
+      }
+    };
+  }
+  function registry(close) {
+    return {
+      name:close?'dot_close':'dot_list',
+      description:close?'Archive a team in relay only. Requires explicit user confirmation. Does not terminate remote agents.':'List teams or inspect a team and its last 30 job IDs. Use before_turn for older history.',
+      parameters:close?object({team:teamName,confirm:bool},['team','confirm']):object({team:teamName,before_turn:{type:'integer',minimum:1}}),
+      output:jobOutput,
+      async execute(args={},exec){
+        if(close && (!args.team||args.confirm!==true))throw Error('Explicit close confirmation required.');
+        const c=await clientFor(exec);
+        const q=new URLSearchParams();
+        if(args.team)q.set('team',args.team);
+        if(args.before_turn)q.set('before',args.before_turn);
+        try{
+          if(close)await requireCompatible(c,check);
+          const data=await request(c,close?'teams/close':'teams?'+q,close?{method:'POST',body:{team:args.team,confirm:true}}:{});
+          return {status:close?'closed':'ok',content:c.clean(JSON.stringify(data.teams))};
+        }catch(err){return {status:'error',warning:safeError(err)}}
+      }
+    };
+  }
+  return { dotDelegateTool, dotStatusTool, dotJobTool, dotCancelTool,
+    dotSpawnTool:dispatch('spawn'),dotFollowupTool:dispatch('followup'),dotListTool:registry(false),dotCloseTool:registry(true),dotAttachTool };
 }
 
 export function apply(ctx, config = {}) {

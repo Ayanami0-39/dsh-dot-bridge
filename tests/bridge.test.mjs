@@ -19,6 +19,19 @@ const status = {
 const response = (data, code = 200) => Response.json(data, { status: code });
 const noLeak = value => assert.doesNotMatch(JSON.stringify(value), /private-prefix|fake-sensitive-token|relay\.invalid|private-task/);
 
+test('hybrid writes require server capability and explicit local targets', async t=>{
+  const f=await fixture(t,()=>assert.fail('unexpected write'));
+  const args={team:'demo',agents:[{name:'test',environment:'local',device:'Computer',task:'test'}]};
+  const preview=await f.dotSpawnTool.execute({...args,dry_run:true});
+  assert.equal(preview.model,'gpt-6.3-astra');
+  assert.equal(preview.reasoningEffort,'xhigh');
+  assert.equal(f.calls.length,0);
+  assert.equal((await f.dotSpawnTool.execute(args)).status,'not_submitted');
+  assert.deepEqual(f.calls.map(c=>c.path),['/api/status']);
+  await assert.rejects(f.dotFollowupTool.execute({team:'demo',tasks:[{agent:'test',task:'next',device:'other'}]}));
+  await assert.rejects(f.dotAttachTool.execute({team:'demo',agent:'test',device:'Computer',confirm:true,thread_id:'invalid'}));
+});
+
 async function fixture(t, handler, options = {}) {
   const root = resolve('tests');
   const stateDir = await mkdtemp(join(root, 'fixture-'));
@@ -116,7 +129,7 @@ test('status reports compatibility, per-queue subscription and outbox counts onl
   const f = await fixture(t);
   const tool = f.dotStatusTool;
   const out = await tool.execute({});
-  assert.equal(out.version, '0.6.1');
+  assert.equal(out.version, '0.8.0');
   assert.equal(out.mcpCompatible, true);
   assert.equal(out.mcpSubscriptionCount, 2);
   assert.equal(out.mcpQueueSubscriptionCount, 1);
@@ -267,7 +280,7 @@ test('DSH Host registers all tools, optional skill and owned disposers', () => {
     assert.deepEqual(deps, ['skills']);
     fn({ effect, skills: { register(skill) { assert.match(skill.content, /dot_cancel/); return register(skill); } } });
   } });
-  assert.deepEqual(names, ['dot_delegate', 'dot_status', 'dot_job', 'dot_cancel', 'dot-bridge']);
+  assert.deepEqual(names, ['dot_delegate', 'dot_status', 'dot_job', 'dot_cancel', 'dot_spawn', 'dot_followup', 'dot_list', 'dot_close', 'dot_attach', 'dot-bridge']);
   disposers.reverse().forEach(fn => fn());
   assert.equal(names.length, 0);
 });

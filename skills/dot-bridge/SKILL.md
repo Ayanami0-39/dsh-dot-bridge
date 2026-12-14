@@ -3,7 +3,16 @@ name: dot-bridge
 description: 用户要求通过 Dot MCP Server 委派、查回、取消任务或排查中继时使用。
 ---
 
-# Dot 桥接：先分清新任务和已有任务
+# Dot 单次任务和持续委派
+
+dot_spawn 的 agents 每项默认 environment=cloud。只有用户要求在指定设备执行时才设 environment=local 和 device（已连接的计算机名），同一团队可混用。明确任务范围和只读限制。禁止将本地任务改派云端。用户明确要求绑定已有本地线程时使用 dot_attach({"team":"research","agent":"engineer","device":"workstation","thread_id":"<UUID>","confirm":true})，仅登记，不派单。用 dot_list 查看 agents 与 bindings，verified 表示 Dot 已回报匹配的标识，未独立验证设备或模型。dot_followup 只传别名与新指令，沿用原线程。失败时不得擅自重建、重试或降级。
+
+默认 gpt-6.3-astra + xhigh。用户没有指定时，省略 model 和 reasoning_effort，不要从旧会话补写 ultra。单次任务用 dot_delegate。团队按以下步骤处理。
+
+- 先用 dot_list({}) 查团队。新建示例 dot_spawn({"team":"research","agents":[{"name":"a","task":"分析内存"},{"name":"b","task":"分析调度"}]})。团队和别名使用英文、数字、下划线或短横线，首字符为字母或数字。
+- 追加前用 dot_list({"team":"research"}) 查询状态和轮次。idle 时使用 dot_followup({"team":"research","tasks":[{"agent":"a","task":"继续分析内存"},{"agent":"b","task":"继续分析调度"}]})。只发新指令，继承原团队配置。支持单个目标，若 Dot 拒绝则报告失败，不要编造第二项工作或偷偷换代理。
+- 每轮先 dry_run 保存 UUID，再使用同一 operation_id 正式派单，默认异步。dot_job 查询进度和正文。团队内同一时刻只有一轮在途。dot_list 返回最近 30 轮的任务 ID，before_turn 可翻页。路径为 Dot 自报，失效时禁止自动重建。只有用户明确要求时才能 dot_close({"team":"research","confirm":true})，仅归档关联，不终止远端代理，名称不复用。
+
 
 只在用户希望把内容交给 OpenAI Dot 时派单。中继和 Dot 会看到任务；不要附带令牌、私有 URL、凭据文件、未获准共享的上下文。审批、额度和可用模型由平台及账号决定。`read_only` 是请求，不是隔离。工具不可用时报告缺少插件，不要改走其他渠道。
 

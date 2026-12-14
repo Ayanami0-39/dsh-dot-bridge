@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Dot bridge (MCP Events)",
-    "description": "Send tasks to OpenAI Dot through a self-hosted MCP Events relay (0.2.0+), recover results, request cancellation and diagnose subscriptions. Model availability, approvals and usage depend on the account and platform."
+    "description": "Use relay 0.4.0 for persistent cloud agents, local Codex threads, existing thread attachment and one-shot jobs. Model availability, approvals and usage depend on the account and platform."
   }
 }

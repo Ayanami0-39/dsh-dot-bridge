@@ -1,8 +1,44 @@
-# dsh-dot-bridge v0.6.1
+# dsh-dot-bridge v0.8.0
 
 在 DeepSeek Harness（DSH）里通过自建 MCP Events 中继向 OpenAI Dot 派单，按操作 UUID 或任务 ID 查回结果。插件只使用这一条通道：DSH 通过 HTTPS 调用中继管理 API，中继通过 `job.created` 通知 Dot，由 Dot 领取任务并回写结果。
 
-**升级顺序：先升级服务器/VPS 上的 [dsh-dot-mcp-server](https://github.com/hartienyu/dsh-dot-mcp-server) 到 0.2.0 或更高稳定版，再升级插件。** 0.1 可能忽略幂等键，导致重试创建重复任务。插件每次写入前都重新检查 `/api/status`，版本太旧、缺失或检查失败时停止写入。不要让新旧实例混在同一个负载均衡池中。
+**升级顺序：先升级服务器/VPS 上的 [dsh-dot-mcp-server](https://github.com/Ayanami0-39/dsh-dot-mcp-server) 到支持 hybridTeams 的 0.4.0 扩展版，再升级插件。** 0.1 可能忽略幂等键，导致重试创建重复任务。插件每次写入前都重新检查 `/api/status`，版本太旧、缺失或检查失败时停止写入。不要让新旧实例混在同一个负载均衡池中。
+
+## 云端与本地混合委派
+
+此分支基于 [hartienyu/dsh-dot-bridge](https://github.com/hartienyu/dsh-dot-bridge)。本地任务要求 Dot 已连接指定设备，设备在线，并具备相应权限。插件无法授予额外权限。团队功能要求 /api/status 返回 hybridTeams=true。未升级的中继仍可使用兼容的单次派单。
+
+```js
+// 工具调用示例，Workstation 替换为 Dot 中显示的设备名
+dot_spawn({team:"demo",agents:[
+  {name:"review",environment:"cloud",task:"比较两种分页策略"},
+  {name:"bench",environment:"local",device:"Workstation",task:"只读查询 Python 版本"}
+]})
+// 等 dot_job 报告 completed，检查绑定
+dot_list({team:"demo"})
+dot_followup({team:"demo",tasks:[{agent:"bench",task:"沿用原线程，只读查询当前工作目录"}]})
+// 待团队空闲后登记用户明确指定的既有线程，也可指定新团队名
+dot_attach({team:"demo",agent:"existing",device:"Workstation",thread_id:"<已有线程 UUID>",confirm:true})
+dot_followup({team:"demo",tasks:[{agent:"existing",task:"概述上一轮完成的工作"}]})
+```
+
+dot_spawn 在整轮成功且回执完整后自动登记。dot_attach 仅登记，既不启动任务也不改变线程模型。首次续接收到匹配回执后 bindings.verified 才变为 true，这只代表 Dot 回报了同一标识。每个线程至多属于一个未归档团队。完全相同的绑定可重复提交，无法覆盖已有别名。同一团队按轮串行，失败时保留原绑定，不会派给其他设备。云端与本地执行均受实际环境限制。默认只读是行为要求，只有明确需要写入且有权限时才使用 read_only:false。团队或目标有只读限制时整轮按只读请求。
+
+## 持久会话
+
+配套本地中继 0.4.0。单次任务保留 dot_delegate。请求默认 gpt-6.3-astra + xhigh，用户明确指定的参数优先。
+
+```js
+dot_spawn({team:"inference",agents:[{name:"paging",task:"分析分页内存开销"},{name:"prefix",task:"分析前缀缓存命中"}]})
+dot_list({team:"inference"}) // 查看 active、agents、history
+// 等待第一轮完成后再追加
+dot_followup({team:"inference",tasks:[{agent:"paging",task:"延续上次的例子估算尾页浪费"},{agent:"prefix",task:"延续上次的例子比较 LRU 和 LFU"}]})
+dot_job({job_id:"<回执中的 jobId>",wait:true})
+```
+
+每轮先用 dry_run:true 生成并保留 operationId，再使用相同参数和 operation_id 发送。团队调用默认异步。dot_list({}) 列出全部团队，指定 team 可查最近 30 轮，用 before_turn 向前翻页。dot_close({team:"inference",confirm:true}) 只归档空闲团队，名称不再复用，不终止远端进程。
+
+每轮允许 1–8 个不同目标。单项任务可能被 Dot 拒绝。仅提交真实独立任务，不要补造任务。回执的 direct 代表 Dot 负责调度；子代理是否启动、路径及上下文保留情况依赖 Dot 的回报。中继重启可恢复映射，无法保证远端代理长期存在。
 
 ## 安装与配置
 
@@ -16,7 +52,7 @@ mcpRelayUrl: https://relay.example.invalid/PRIVATE_PREFIX
 mcpAdminTokenEnv: DOT_MCP_ADMIN_TOKEN
 mcpQueue: default
 defaultModel: gpt-6.3-astra
-defaultReasoningEffort: ultra
+defaultReasoningEffort: xhigh
 defaultMode: subagent
 defaultTimeoutSec: 600
 maxOutputChars: 60000
@@ -24,7 +60,7 @@ customAliases: {}
 stateDir: ''
 ```
 
-5. 调用 `dot_status({})`。确认 `version` 为 `0.6.1`、`mcpCompatible` 为 `true`、`mcpQueueSubscriptionCount` 大于 0。`mcpSubscriptionCount` 是所有队列的总数。仅有订阅或出站队列计数不代表 Dot 已收到、已领取或已完成。
+5. 调用 `dot_status({})`。确认 `version` 为 `0.8.0`、`mcpCompatible` 为 `true`、`mcpQueueSubscriptionCount` 大于 0。`mcpSubscriptionCount` 是所有队列的总数。仅有订阅或出站队列计数不代表 Dot 已收到、已领取或已完成。
 
 **数据与费用**：任务正文会发送到中继和 Dot，工具调用和结果可能进入 DSH 会话记录。只发送获准共享的材料，不要包含令牌、私有 URL 或本机凭据。`read_only:true` 是给 Dot 的行为要求，不是技术隔离。模型可用性、审批、计费与额度均以平台和账号为准。
 
