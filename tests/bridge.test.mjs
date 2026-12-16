@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { apply, createDotTools } from '../index.js';
+import {directory,threadPage,selectThread} from '../lib/threads.js';
 import { normalizeModelSelection } from '../lib/prompt.js';
 import { compatible, normalizeRelayUrl, validOperationId, waitForJob } from '../lib/mcp-relay.js';
 
@@ -18,6 +19,40 @@ const status = {
 };
 const response = (data, code = 200) => Response.json(data, { status: code });
 const noLeak = value => assert.doesNotMatch(JSON.stringify(value), /private-prefix|fake-sensitive-token|relay\.invalid|private-task/);
+
+test('read-only directory, archive filtering, duplicate names, stable selection and name binding',async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const root=await mkdtemp(join(resolve('tests'),'fixture-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const cache=join(root,'snapshot.json');
+  const db=new DatabaseSync(join(root,'state_5.sqlite'));
+  db.exec('CREATE TABLE threads(id,title,name,source,updated_at,archived)');
+  db.prepare('INSERT INTO threads VALUES(?,?,?,?,?,?)').run(key,'not shown','项目 A','vscode',500,0);
+  db.prepare('INSERT INTO threads VALUES(?,?,?,?,?,?)').run('33333333-3333-4333-8333-333333333333','old','old','vscode',300,1);
+  db.close();
+  await writeFile(cache,JSON.stringify({device:'workstation',threads:[{id:'22222222-2222-4222-8222-222222222222',title:'项目 A',updatedAt:200}]}));
+  const read=device=>directory(device,{host:'workstation',home:root,cache});
+  await assert.rejects(read('other'));
+  const rows=await read('workstation');
+  assert.equal(rows.length,2);
+  assert.equal(threadPage(rows,{query:'项目',limit:1}).nextOffset,1);
+  assert.throws(()=>selectThread(rows,{thread_name:'项目 A'}),/Ambiguous/);
+  assert.throws(()=>selectThread(rows,{thread_name:'改名',selection:rows[0].selection}));
+  assert.equal(selectThread(rows,{thread_name:'项目 A',selection:rows[0].selection}),key);
+  const calls=[];
+  const p=createDotTools({credentials:{resolve:()=>({value:token})}},{mcpRelayUrl:base},{
+    directory:read,checkMcpRelayImpl:async()=>({...status,hybridTeams:true}),
+    fetchImpl:async(url,init)=>{calls.push(JSON.parse(init.body));return response({ok:true,teams:[]})}
+  });
+  const list=await p.dotThreadsTool.execute({device:'workstation'});
+  assert.ok(!list.content.includes(key)&&!list.content.includes('not shown'));
+  const args={team:'demo',agent:'a',device:'workstation',thread_name:'项目 A',confirm:true};
+  await assert.rejects(p.dotAttachTool.execute(args),/Ambiguous/);
+  assert.equal(calls.length,0);
+  assert.equal((await p.dotAttachTool.execute({...args,selection:rows[0].selection})).status,'attached');
+  assert.equal(calls[0].thread_id,key);
+  assert.ok(!JSON.stringify(calls).includes('项目'));
+});
 
 test('hybrid writes require server capability and explicit local targets', async t=>{
   const f=await fixture(t,()=>assert.fail('unexpected write'));
@@ -66,7 +101,7 @@ test('model aliases, auto, custom, unknown model and URL validation', () => {
   assert.equal(normalizeRelayUrl(` ${base}/// `), base);
   assert.equal(normalizeRelayUrl('http://localhost:1234'), 'http://localhost:1234');
   for (const url of ['http://remote.invalid', 'https://user:pass@remote.invalid', `${base}?key=123`, `${base}#x`]) assert.equal(normalizeRelayUrl(url), '');
-  assert.equal(compatible('0.10.0'), true);
+  assert.equal(compatible('0.11.0'), true);
   assert.equal(compatible('1.0.0'), true);
 });
 
@@ -129,7 +164,7 @@ test('status reports compatibility, per-queue subscription and outbox counts onl
   const f = await fixture(t);
   const tool = f.dotStatusTool;
   const out = await tool.execute({});
-  assert.equal(out.version, '0.8.0');
+  assert.equal(out.version, '0.11.0');
   assert.equal(out.mcpCompatible, true);
   assert.equal(out.mcpSubscriptionCount, 2);
   assert.equal(out.mcpQueueSubscriptionCount, 1);
@@ -280,7 +315,22 @@ test('DSH Host registers all tools, optional skill and owned disposers', () => {
     assert.deepEqual(deps, ['skills']);
     fn({ effect, skills: { register(skill) { assert.match(skill.content, /dot_cancel/); return register(skill); } } });
   } });
-  assert.deepEqual(names, ['dot_delegate', 'dot_status', 'dot_job', 'dot_cancel', 'dot_spawn', 'dot_followup', 'dot_list', 'dot_close', 'dot_attach', 'dot-bridge']);
+  assert.deepEqual(names, ['dot_delegate', 'dot_status', 'dot_job', 'dot_cancel', 'dot_spawn', 'dot_followup', 'dot_list', 'dot_close', 'dot_attach', 'dot_threads', 'dot_restore', 'dot-bridge']);
   disposers.reverse().forEach(fn => fn());
   assert.equal(names.length, 0);
+});
+
+test('desktop snapshot rejects missing pages and preserves confirmed archive markers',async t=>{
+  const {sync}=await import('../scripts/sync-threads.mjs');
+  const dir=await mkdtemp(join(resolve('tests'),'fixture-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const path=join(dir,'cache.json');
+  const save=(active,archived=[])=>sync({complete:true,device:'PC',active,archived},path,'PC');
+  const record={id:key,title:'title',updatedAt:123};
+  save([record]);
+  assert.throws(()=>save([]));
+  assert.deepEqual(JSON.parse(await readFile(path)).threads,[record]);
+  assert.equal(save([],[key]).archived,1);
+  assert.equal(save([]).archived,1);
+  assert.equal(save([record]).archived,0);
 });

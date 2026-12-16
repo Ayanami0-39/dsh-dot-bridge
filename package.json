@@ -1,6 +1,6 @@
 {
   "name": "dsh-dot-bridge",
-  "version": "0.8.0",
+  "version": "0.11.0",
   "type": "module",
   "description": "Delegate DeepSeek Harness tasks to OpenAI Dot via a self-hosted MCP Events relay (dsh-dot-mcp-server).",
   "license": "MIT",
@@ -17,6 +17,7 @@
     "lib",
     "skills/dot-bridge/SKILL.md",
     "scripts/doctor.mjs",
+    "scripts/sync-threads.mjs",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",

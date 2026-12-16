@@ -1,8 +1,26 @@
-# dsh-dot-bridge v0.8.0
+# dsh-dot-bridge v0.11.0
 
 在 DeepSeek Harness（DSH）里通过自建 MCP Events 中继向 OpenAI Dot 派单，按操作 UUID 或任务 ID 查回结果。插件只使用这一条通道：DSH 通过 HTTPS 调用中继管理 API，中继通过 `job.created` 通知 Dot，由 Dot 领取任务并回写结果。
 
-**升级顺序：先升级服务器/VPS 上的 [dsh-dot-mcp-server](https://github.com/Ayanami0-39/dsh-dot-mcp-server) 到支持 hybridTeams 的 0.4.0 扩展版，再升级插件。** 0.1 可能忽略幂等键，导致重试创建重复任务。插件每次写入前都重新检查 `/api/status`，版本太旧、缺失或检查失败时停止写入。不要让新旧实例混在同一个负载均衡池中。
+**升级顺序：先升级服务器/VPS 上的 [dsh-dot-mcp-server](https://github.com/Ayanami0-39/dsh-dot-mcp-server) 到支持 teamProgress 的 0.5.0 扩展版，再升级插件。** 0.1 可能忽略幂等键，导致重试创建重复任务。插件每次写入前都重新检查 `/api/status`，版本太旧、缺失或检查失败时停止写入。不要让新旧实例混在同一个负载均衡池中。
+
+## 按名称绑定本机 Codex 会话
+
+先调用 `dot_threads({query:"关键词"})`，再调用 `dot_attach({team:"demo",agent:"lab",thread_name:"完整会话标题",confirm:true})`。重名时请用户按更新时间选择，将对应的 selection 一并传入。原 thread_id 参数仍可用。已归档或重命名的本地条目会在下次读取时更新，短选择码不依赖列表顺序。
+
+列表只读当前设备 CODEX_HOME 的 SQLite 索引，默认 ~/.codex，依赖 Node 内置 SQLite。它不读取聊天消息表，不向中继发送列表。标题可能包含用户首条消息的片段，查询结果会进入 DSH 会话。可选 ~/.dsh-dot-bridge/desktop-threads.json 格式为 `{"device":"Workstation","threads":[{"id":"<UUID>","title":"示例","updatedAt":1700000000}]}`，用于补充仅在桌面历史可见的线程，可由桌面端自动刷新。设备名与主机名匹配时才会读取。绑定只登记关联，实际续接由 Dot 回执确认。
+
+## 托管会话同步
+
+每次 dot_threads 和按名 dot_attach 都读取 /api/teams，合并本机的 local 目标与桌面标题。列表只发起只读请求，不上传本机目录，也不派发任务。正式标题尚未同步时，用 team/agent 查询。相同 UUID 只出现一次，按名冲突时需要 selection。桌面快照标记已归档的 UUID 不会从中继重新出现。dot_close 只关闭团队关联。中继不可达时可查看本地结果，按名绑定等待恢复。
+
+桌面历史需由具备权限的 Codex 主机提供。安装 npm 包不会自行获得 Codex Desktop 历史权限。在 Codex Desktop 中安排周期任务，使用 list_threads 的 history 模式分别分页读取 durable 主机的活跃及归档列表，按已确认的设备筛选。只导出最小元数据，禁止凭标题猜测设备。将下列格式的完整 JSON 通过标准输入交给 `node scripts/sync-threads.mjs`，可选第一个参数指定缓存文件。默认路径为 ~/.dsh-dot-bridge/desktop-threads.json。自定义路径应与 createDotTools 的第三参数 desktopCache 一致。
+
+```json
+{"device":"Workstation","complete":true,"active":[{"id":"11111111-1111-4111-8111-111111111111","title":"示例","updatedAt":1700000000}],"archived":[]}
+```
+
+updatedAt 为 Unix 秒，archived 只包含已确认归档的线程 UUID。切勿将标题拼入 shell 命令。缺页、设备不符、重复 ID 或缺失旧线程且未确认归档时应停止更新，保留旧缓存。同步器使用同目录临时文件并原子替换，列表中的 syncedAt 为最近一次成功快照时间。新标题会使旧选择码失效，旧名称无法再绑定。已保存的团队绑定不受改名影响。
 
 ## 云端与本地混合委派
 
@@ -22,7 +40,13 @@ dot_attach({team:"demo",agent:"existing",device:"Workstation",thread_id:"<已有
 dot_followup({team:"demo",tasks:[{agent:"existing",task:"概述上一轮完成的工作"}]})
 ```
 
-dot_spawn 在整轮成功且回执完整后自动登记。dot_attach 仅登记，既不启动任务也不改变线程模型。首次续接收到匹配回执后 bindings.verified 才变为 true，这只代表 Dot 回报了同一标识。每个线程至多属于一个未归档团队。完全相同的绑定可重复提交，无法覆盖已有别名。同一团队按轮串行，失败时保留原绑定，不会派给其他设备。云端与本地执行均受实际环境限制。默认只读是行为要求，只有明确需要写入且有权限时才使用 read_only:false。团队或目标有只读限制时整轮按只读请求。
+升级后先刷新 Dot 的 MCP 工具清单，核对 progress_job 可用。旧清单仍可用最终回执绑定，但不支持中途登记或续期，长任务可能超时。
+
+配合 MCP Server 0.5.0，dot_spawn 接受 Dot 的 progress_job 分批登记，后续失败时保留已登记目标。dot_job 显示 stage、heartbeatAt、leaseUntil，dot_list 查看当前绑定。空绑定不证明线程不存在。等待期间每 5 分钟续期，15 分钟超时释放团队，不会终止远端工作或自动重派。
+
+最新 spawn 失败或取消后，可经用户授权用 dot_restore({team:"demo",job_id:"job_...",device:"Workstation",confirm:true,bindings:[{agent:"bench",thread_id:"<UUID>"}]}) 补登。Bridge 检查当前设备的本地索引及桌面快照，服务端核对原任务、别名、设备和唯一占用。人工恢复不代表已核验执行结果，首次续接回执匹配后才标为 verified。
+
+dot_attach 仅登记，既不启动任务也不改变线程模型。首次续接收到匹配回执后 bindings.verified 才变为 true，这只代表 Dot 回报了同一标识。每个线程至多属于一个未归档团队。完全相同的绑定可重复提交，无法覆盖已有别名。同一团队按轮串行，失败时保留原绑定，不会派给其他设备。云端与本地执行均受实际环境限制。默认只读是行为要求，只有明确需要写入且有权限时才使用 read_only:false。团队或目标有只读限制时整轮按只读请求。
 
 ## 持久会话
 
@@ -60,7 +84,7 @@ customAliases: {}
 stateDir: ''
 ```
 
-5. 调用 `dot_status({})`。确认 `version` 为 `0.8.0`、`mcpCompatible` 为 `true`、`mcpQueueSubscriptionCount` 大于 0。`mcpSubscriptionCount` 是所有队列的总数。仅有订阅或出站队列计数不代表 Dot 已收到、已领取或已完成。
+5. 调用 `dot_status({})`。确认 `version` 为 `0.11.0`、`mcpCompatible` 为 `true`、`mcpQueueSubscriptionCount` 大于 0。`mcpSubscriptionCount` 是所有队列的总数。仅有订阅或出站队列计数不代表 Dot 已收到、已领取或已完成。
 
 **数据与费用**：任务正文会发送到中继和 Dot，工具调用和结果可能进入 DSH 会话记录。只发送获准共享的材料，不要包含令牌、私有 URL 或本机凭据。`read_only:true` 是给 Dot 的行为要求，不是技术隔离。模型可用性、审批、计费与额度均以平台和账号为准。
 
