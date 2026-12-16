@@ -50,7 +50,7 @@ dot_attach 仅登记，既不启动任务也不改变线程模型。首次续接
 
 ## 持久会话
 
-配套本地中继 0.4.0。单次任务保留 dot_delegate。请求默认 gpt-6.3-astra + xhigh，用户明确指定的参数优先。
+配套本地中继 0.5.0。单次任务保留 dot_delegate。请求默认 gpt-6.3-astra + xhigh，用户明确指定的参数优先。
 
 ```js
 dot_spawn({team:"inference",agents:[{name:"paging",task:"分析分页内存开销"},{name:"prefix",task:"分析前缀缓存命中"}]})
